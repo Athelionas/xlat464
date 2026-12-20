@@ -1,0 +1,13 @@
+[package]
+name = "xlat464-common"
+edition.workspace = true
+# Loaded into the kernel, which is GPL-2.0: see "Licence" in the README.
+license = "GPL-2.0-or-later"
+version.workspace = true
+
+[features]
+default = []
+user = ["dep:aya"]
+
+[dependencies]
+aya = { workspace = true, optional = true }

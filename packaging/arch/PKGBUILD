@@ -1,0 +1,120 @@
+# Maintainer: Roland Ferenczy <athelionas@gmail.com>
+#
+# Arch Linux package of xlat464. This file builds the commit that is checked
+# out in this repository (uncommitted changes are not packaged):
+#
+#     cd packaging/arch && makepkg --syncdeps --clean
+#     pacman -U xlat464-*.pkg.tar.zst
+#
+# packaging/aur.sh derives from it the package definition for a published
+# release, which takes the source from a public repository instead: the two
+# blocks marked "local" are what differs.
+
+pkgname=xlat464
+# >>> local: version and source
+# The version of Cargo.toml, the number of commits and the commit. Computed
+# here and not in pkgver(), which would rewrite this file at every build.
+_repository=$(git -C "$(dirname "$(realpath "${BASH_SOURCE[0]}")")" rev-parse --show-toplevel)
+pkgver=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' "$_repository/Cargo.toml")
+pkgver+=".r$(git -C "$_repository" rev-list --count HEAD).g$(git -C "$_repository" rev-parse --short=7 HEAD)"
+# <<< local
+pkgrel=1
+pkgdesc='eBPF 464XLAT: a stateful NAT64 for routers and a CLAT for hosts'
+arch=('x86_64')
+license=('GPL-3.0-or-later' 'GPL-2.0-or-later')
+depends=('gcc-libs' 'glibc')
+# cargo and rust-src: the distribution's rust and rust-src packages, or
+# rustup, which then installs the toolchain pinned in rust-toolchain.toml.
+makedepends=('cargo' 'rust-src' 'bpf-linker' 'git')
+checkdepends=('llvm' 'python')
+optdepends=(
+    'nftables: masquerading and firewall for the translated IPv4 traffic'
+    'systemd: the xlat464-nat64 and xlat464-clat services'
+)
+install=xlat464.install
+# The eBPF object is linked by bpf-linker, not by the system linker. The
+# release profile has no debug information to split off.
+options=('!lto' '!debug')
+
+prepare() {
+    # >>> local: extract
+    if [[ -n $(git -C "$_repository" status --porcelain) ]]; then
+        warning 'the repository has uncommitted changes, which are not packaged'
+    fi
+    rm -rf "$srcdir/$pkgname"
+    git -C "$_repository" archive --prefix="$pkgname/" HEAD | tar -x -C "$srcdir"
+    # <<< local
+    cd "$srcdir/$pkgname"
+    # Everything the build needs from the network, so that build() and
+    # check() run without it: the crates of Cargo.lock, and those of the
+    # standard library's own lock file for the eBPF target (-Z build-std).
+    cargo fetch --locked
+    RUSTC_BOOTSTRAP=1 cargo fetch --locked -Z build-std=core --target bpfel-unknown-none \
+        --manifest-path xlat464-ebpf/Cargo.toml
+}
+
+# The binary must not name the build directory or the builder's home
+# directory: panic locations and the eBPF object's BTF embed source paths.
+# A compiler wrapper is the one place that reaches both builds, because the
+# eBPF build (aya-build) sets its own compiler flags.
+_build_environment() {
+    local cargo_home=${CARGO_HOME:-$HOME/.cargo} rustup_home=${RUSTUP_HOME:-$HOME/.rustup}
+    cat >"$srcdir/rustc-wrapper" <<WRAPPER
+#!/bin/sh
+case " \$* " in
+*" --crate-name "*) exec "\$@" \\
+    --remap-path-prefix="$srcdir/$pkgname=/usr/src/$pkgname" \\
+    --remap-path-prefix="$cargo_home=/usr/src/cargo" \\
+    --remap-path-prefix="$rustup_home=/usr/src/rustup" ;;
+*) exec "\$@" ;;
+esac
+WRAPPER
+    chmod +x "$srcdir/rustc-wrapper"
+    export RUSTC_WRAPPER="$srcdir/rustc-wrapper"
+    export CARGO_TARGET_DIR=target
+    # prepare() has fetched everything; the nested eBPF build obeys this too.
+    export CARGO_NET_OFFLINE=true
+}
+
+build() {
+    cd "$srcdir/$pkgname"
+    _build_environment
+    cargo build --release --frozen
+}
+
+check() {
+    cd "$srcdir/$pkgname"
+    _build_environment
+    cargo test --release --frozen
+    # The kernel rejects a program whose stack exceeds 512 bytes.
+    tools/bpf-stack-depth.py
+}
+
+package() {
+    cd "$srcdir/$pkgname"
+    install -D -m 0755 target/release/xlat464 "$pkgdir/usr/bin/xlat464"
+    if grep -q -a -F -e "$srcdir" -e "$HOME" "$pkgdir/usr/bin/xlat464"; then
+        error 'the binary names a directory of the build host'
+        return 1
+    fi
+
+    local unit
+    for unit in xlat464-nat64.service xlat464-clat.service; do
+        install -D -m 0644 "dist/$unit" "$pkgdir/usr/lib/systemd/system/$unit"
+        sed -i -e 's|/usr/local/bin/|/usr/bin/|g' -e 's|/usr/local/share/doc/|/usr/share/doc/|g' \
+            "$pkgdir/usr/lib/systemd/system/$unit"
+        if grep -q '/usr/local' "$pkgdir/usr/lib/systemd/system/$unit"; then
+            error "$unit still refers to /usr/local"
+            return 1
+        fi
+    done
+
+    install -D -m 0644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+    install -D -m 0644 -t "$pkgdir/usr/share/doc/$pkgname/examples" \
+        dist/nat64.example.toml dist/clat.example.toml
+
+    # Configurations are the administrator's and may describe the network:
+    # readable by root only. None is installed, because which file exists
+    # decides whether this host is a NAT64 or a CLAT.
+    install -d -m 0700 "$pkgdir/etc/$pkgname"
+}

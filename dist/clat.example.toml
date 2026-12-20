@@ -1,0 +1,24 @@
+# xlat464 as a CLAT (RFC 6877): IPv4 for the programs of an IPv6-only host.
+# Install as /etc/xlat464/clat.toml (mode 0600) for dist/xlat464-clat.service.
+# See the README section "CLAT: IPv4 on an IPv6-only host".
+
+# The slow path's TAP device; it also carries the host's IPv4 address
+# 192.0.0.1. No network manager should configure it.
+tap_name = "clat"
+pin_dir = "/sys/fs/bpf/clat"
+
+[clat]
+# The uplink: the interface with IPv6 connectivity to the NAT64.
+interface = "eth0"
+# The NAT64 prefix of the network (RFC 6052). Without it, the daemon
+# discovers the prefix and translates only while the network announces one:
+# from the PREF64 option of router advertisements (RFC 8781) and, while no
+# router sends that, from the resolver's answer for ipv4only.arpa (RFC 7050).
+# prefix = "64:ff9b::/96"
+# The DNS64 answer cannot be authenticated. Set to false to rely on router
+# advertisements alone. Only without a configured prefix.
+# dns64 = true
+# The IPv6 address translated traffic is sent from. By default the daemon
+# chooses a random one in an on-link prefix of the uplink, which needs no
+# configuration on the router.
+# address = "2001:db8:1::c1a7"

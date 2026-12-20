@@ -1,0 +1,39 @@
+[Unit]
+Description=eBPF CLAT: IPv4 for an IPv6-only host (464XLAT)
+Documentation=file:///usr/local/share/doc/xlat464/README.md
+After=network.target
+
+[Service]
+Type=exec
+ExecStartPre=/usr/local/bin/xlat464 check --config /etc/xlat464/clat.toml
+ExecStart=/usr/local/bin/xlat464 run --config /etc/xlat464/clat.toml
+Restart=on-failure
+RestartSec=5s
+
+# Loading and attaching TC programs, routes, addresses and neighbour entries;
+# CAP_NET_RAW for the ICMPv6 socket that receives router advertisements.
+CapabilityBoundingSet=CAP_BPF CAP_NET_ADMIN CAP_PERFMON CAP_NET_RAW
+NoNewPrivileges=yes
+# Everything read-only except /dev, /proc and /sys (map pins in /sys/fs/bpf)
+# and the directory in which the daemon tells `xlat464 status` its state.
+RuntimeDirectory=xlat464
+RuntimeDirectoryMode=0700
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+# AF_INET6 for that socket; with AF_INET, for the resolver (DNS64 discovery).
+RestrictAddressFamilies=AF_NETLINK AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

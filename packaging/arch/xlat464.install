@@ -1,0 +1,36 @@
+_manual_installation() {
+    if [ -e /usr/local/bin/xlat464 ]; then
+        echo 'Note: /usr/local/bin/xlat464 from a manual installation precedes this package in PATH; remove it.'
+    fi
+}
+
+post_install() {
+    _manual_installation
+    # A configuration from an earlier manual installation is kept and used.
+    if [ -e /etc/xlat464/nat64.toml ] || [ -e /etc/xlat464/clat.toml ]; then
+        echo 'xlat464 uses the existing configuration in /etc/xlat464.'
+        return
+    fi
+    cat <<'MESSAGE'
+xlat464 is not configured yet. Copy one example and edit it:
+
+  NAT64 (router):  install -m 0600 /usr/share/doc/xlat464/examples/nat64.example.toml /etc/xlat464/nat64.toml
+                   systemctl enable --now xlat464-nat64
+  CLAT (host):     install -m 0600 /usr/share/doc/xlat464/examples/clat.example.toml /etc/xlat464/clat.toml
+                   systemctl enable --now xlat464-clat
+
+`xlat464 check` validates a configuration without changing anything.
+MESSAGE
+}
+
+post_upgrade() {
+    # A running translator keeps the old programs until it is restarted;
+    # restarting interrupts translation, so it is left to the administrator.
+    local unit
+    for unit in xlat464-nat64.service xlat464-clat.service; do
+        if systemctl --quiet is-active "$unit" 2>/dev/null; then
+            echo "$unit is running the previous version: systemctl restart $unit"
+        fi
+    done
+    _manual_installation
+}

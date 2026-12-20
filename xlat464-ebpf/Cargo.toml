@@ -1,0 +1,17 @@
+[package]
+name = "xlat464-ebpf"
+edition.workspace = true
+# Loaded into the kernel, which is GPL-2.0: see "Licence" in the README.
+license = "GPL-2.0-or-later"
+version.workspace = true
+
+[dependencies]
+aya-ebpf = { workspace = true }
+xlat464-common = { workspace = true }
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "xlat464"
+path = "src/main.rs"

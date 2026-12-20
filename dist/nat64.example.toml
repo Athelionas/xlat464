@@ -1,0 +1,67 @@
+# xlat464 as a NAT64 (RFC 6052, RFC 7915), for /etc/xlat464/nat64.toml and
+# dist/xlat464-nat64.service. All addresses below are documentation/placeholder
+# values: replace them with your own.
+
+# LAN interface the IPv6-only clients are connected to: Ethernet, or a
+# layer-3 device such as WireGuard or PPP. It applies to every [[translation]]
+# below that names no interface of its own.
+interface = "lan0"
+
+# Only these client prefixes are translated (at most 64). Required: the
+# translator never serves arbitrary sources. Where the client prefix is
+# delegated and changes, use "on-link" instead: each LAN interface then
+# serves the prefixes of its own global IPv6 addresses.
+# allowed_sources = ["on-link"]
+allowed_sources = ["2001:db8:1::/48"]
+
+# Seconds a client's pool address is kept after its last packet. Must be at
+# least as long as the longest conntrack timeout (checked at start-up), so
+# that no reply to a previous client's connection reaches the next one.
+mapping_timeout_secs = 7200
+
+# Where the maps read by `xlat464 status` are pinned (on a bpffs). They hold
+# client addresses: the directory is created root-only and removed on exit.
+# pin_dir = "/sys/fs/bpf/xlat464"
+
+# Name of the TAP device the slow path sends translated packets through. Only
+# needs changing when several instances run side by side.
+# tap_name = "xlat464-slow"
+
+# One to 16 translation domains. Each pairs a NAT64 prefix on one LAN
+# interface with its own IPv4 pool. Pools must not overlap, nor prefixes on
+# the same interface.
+[[translation]]
+# NAT64 prefix (RFC 6052): 64:ff9b::/96 or a network-specific prefix of
+# length 32, 40, 48, 56, 64 or 96. Must match DNS64 and PREF64.
+# Not a unique local prefix (fd00::/8): browsers treat it as the local
+# network (see the README, "Choosing the NAT64 prefix").
+prefix = "64:ff9b::/96"
+# IPv4 pool, /16 to /32. Every active client gets one address, which the
+# firewall then masquerades to the WAN address. It must not be used
+# anywhere else on the network.
+# The first and the last address of a pool are never assigned (a /24 serves
+# 254 clients).
+pool = "10.64.0.0/24"
+# Allow private and other non-global IPv4 destinations. Only permitted with
+# a network-specific prefix (RFC 6052 §3.1).
+allow_non_global = false
+
+# A second domain, e.g. a network-specific prefix that may reach private
+# IPv4 networks:
+# [[translation]]
+# prefix = "2001:db8:64::/96"
+# pool = "10.65.0.0/24"
+# allow_non_global = true
+
+# A second LAN interface has its own pool, which the daemon routes there with
+# that interface's MTU. The prefix can be the same (up to 8 interfaces):
+# [[translation]]
+# interface = "wg0"
+# prefix = "64:ff9b::/96"
+# pool = "10.64.1.0/24"
+
+# Clients that always get the same pool address; never expired. One per
+# client and pool at most.
+# [[static_binding]]
+# ipv6 = "2001:db8:1::10"
+# ipv4 = "10.64.0.10"

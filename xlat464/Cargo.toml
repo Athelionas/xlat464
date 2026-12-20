@@ -1,0 +1,27 @@
+[package]
+name = "xlat464"
+description = "eBPF 464XLAT for Linux: NAT64 for routers and CLAT for hosts (RFC 6052, RFC 7915, RFC 6877)"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+anyhow = "1"
+aya = { workspace = true }
+clap = { version = "4", features = ["derive"] }
+env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }
+futures = "0.3"
+libc = "0.2"
+log = "0.4"
+xlat464-common = { workspace = true, features = ["user"] }
+netlink-packet-route = "0.26"
+rtnetlink = "0.19"
+rustix = { version = "1", features = ["fs", "rand", "time"] }
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["macros", "net", "rt", "signal", "time"] }
+toml = "1"
+
+[build-dependencies]
+anyhow = "1"
+aya-build = { workspace = true }
+xlat464-ebpf = { path = "../xlat464-ebpf" }

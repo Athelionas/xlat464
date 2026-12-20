@@ -1,0 +1,24 @@
+[workspace]
+resolver = "3"
+members = ["xlat464", "xlat464-common", "xlat464-ebpf"]
+default-members = ["xlat464", "xlat464-common"]
+
+[workspace.package]
+edition = "2024"
+license = "GPL-3.0-or-later"
+version = "0.1.0"
+
+[workspace.dependencies]
+aya = { version = "0.16", default-features = false }
+aya-build = "0.2.1"
+aya-ebpf = "0.3"
+xlat464-common = { path = "xlat464-common", default-features = false }
+
+[profile.release]
+lto = true
+codegen-units = 1
+
+[profile.release.package.xlat464-ebpf]
+opt-level = 3
+debug = 2
+codegen-units = 1

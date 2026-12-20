@@ -1,0 +1,10 @@
+# Root file system and kernel of the test virtual machine. Built rootless
+# with podman; see harness/run.sh.
+FROM docker.io/library/archlinux:latest
+
+RUN pacman -Syu --noconfirm --needed \
+        linux busybox cpio zstd kmod \
+        iproute2 nftables iperf3 python tcpdump ethtool procps-ng util-linux wireguard-tools perf bpf \
+    && pacman -Scc --noconfirm
+
+COPY guest/make-initramfs.sh /usr/local/bin/make-initramfs

@@ -1,0 +1,35 @@
+[Unit]
+Description=eBPF NAT64 translator
+Documentation=file:///usr/local/share/doc/xlat464/README.md
+After=network-online.target nftables.service
+Wants=network-online.target
+
+[Service]
+Type=exec
+ExecStartPre=/usr/local/bin/xlat464 check --config /etc/xlat464/nat64.toml
+ExecStart=/usr/local/bin/xlat464 run --config /etc/xlat464/nat64.toml
+Restart=on-failure
+RestartSec=5s
+
+# Loading and attaching TC programs, routes and neighbour entries.
+CapabilityBoundingSet=CAP_BPF CAP_NET_ADMIN CAP_PERFMON
+NoNewPrivileges=yes
+# Everything read-only except /dev, /proc and /sys (map pins in /sys/fs/bpf).
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_NETLINK AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
