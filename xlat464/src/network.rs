@@ -81,8 +81,8 @@ const CLAT_ROUTE_METRIC: u32 = 2048;
 /// Valid lifetime of a CLAT's IPv6 address, renewed at every maintenance
 /// interval.
 const CLAT_ADDRESS_LIFETIME_SECS: u32 = 300;
-/// Locally administered unicast address for the permanent neighbour entry.
-const GATEWAY_LINK_ADDRESS: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x64, 0x64];
+/// Link-layer address for the permanent neighbour entry of a CLAT's gateway.
+const GATEWAY_LINK_ADDRESS: [u8; 6] = xlat464_common::maps::CLAT_GATEWAY_MAC;
 const ETH_HLEN: u32 = xlat464_common::proto::ETH_HLEN as u32;
 /// Largest packet IPv4 and IPv6 can express without jumbo payloads.
 const MAX_IP_PACKET: u32 = 65_536;

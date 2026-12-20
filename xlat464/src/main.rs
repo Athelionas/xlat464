@@ -250,6 +250,9 @@ async fn run_clat(config: &Config, clat: &Clat, stop: &mut StopSignals) -> Resul
                 (Some(prefix), _) => prefix,
                 (None, None) => bail!("no NAT64 prefix and no discovery"),
                 (None, Some(discovery)) => {
+                    if !discovery.knows_a_prefix() {
+                        progress.report(format!("waiting for a NAT64 prefix on {name}"));
+                    }
                     let found = tokio::select! {
                         found = discovery.changed(None) => found?,
                         event = uplink.next() => {

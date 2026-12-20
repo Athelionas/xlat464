@@ -188,6 +188,12 @@ pub const fn inject_source_mac(ifindex: u32) -> [u8; 6] {
     [0x02, 0x64, index[0], index[1], index[2], index[3]]
 }
 
+/// Link-layer address of the next hop of a CLAT's IPv4 default route on
+/// Ethernet. No such host exists: the egress program translates what takes
+/// the route, and discards what it does not translate, so that no frame for
+/// this address reaches the wire. Locally administered.
+pub const CLAT_GATEWAY_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x64, 0x64];
+
 /// The interface index carried by [`inject_source_mac`].
 #[inline(always)]
 pub const fn inject_ifindex(source_mac: [u8; 6]) -> u32 {
@@ -401,6 +407,7 @@ counters! {
     DroppedInternal => "dropped_internal", "kernel helper failures";
     PuntedToSlowPath => "punted_to_slow_path", "fragments handed to the daemon for reassembly";
     DroppedSlowPathBusy => "dropped_slow_path_busy", "fragments dropped because the slow path queue was full";
+    DroppedForeignSource => "dropped_foreign_source", "IPv4 packets on a CLAT's route from another address than the CLAT's (forwarded without masquerading)";
     LeftToHost => "left_to_host", "ICMPv6 for the CLAT address that is the host's to answer (neighbour discovery)";
 }
 

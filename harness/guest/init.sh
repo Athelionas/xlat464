@@ -26,6 +26,35 @@ mode=$(sed -n 's/.*harness\.mode=\([a-z0-9]*\).*/\1/p' /proc/cmdline)
 mapfile -t args </work/harness/out/args
 cd /work
 case $mode in
+    units)
+        # systemd as PID 1, so that the packaged units run as installed,
+        # sandbox included. Nothing may touch the test interfaces: udev
+        # would give virtual Ethernet devices other addresses.
+        mkdir -p /etc/systemd/system
+        for unit in systemd-udevd.service systemd-udevd-control.socket systemd-udevd-kernel.socket \
+            systemd-udev-trigger.service systemd-networkd.service systemd-networkd.socket \
+            systemd-resolved.service systemd-timesyncd.service systemd-firstboot.service; do
+            ln -sf /dev/null "/etc/systemd/system/$unit"
+        done
+        cat >/etc/systemd/system/harness.service <<'UNIT'
+[Unit]
+Description=Test of the packaged units
+DefaultDependencies=no
+Requires=sysinit.target
+After=sysinit.target
+
+[Service]
+Type=oneshot
+ExecStart=/work/harness/guest/units.sh
+StandardInput=null
+StandardOutput=tty
+StandardError=tty
+TTYPath=/dev/ttyS0
+TimeoutStartSec=300
+ExecStopPost=/bin/sh -c 'echo "$EXIT_STATUS" >/work/harness/out/status; sync; echo o >/proc/sysrq-trigger'
+UNIT
+        exec /usr/lib/systemd/systemd --unit=harness.service --show-status=no --log-target=console --log-level=warning
+        ;;
     e2e) harness/guest/e2e.sh "${args[@]}" ;;
     bench) harness/guest/bench.sh "${args[@]}" ;;
     shell) setsid -c bash -l </dev/ttyS0 >/dev/ttyS0 2>&1 ;;

@@ -210,8 +210,14 @@ impl Discovery {
     /// routers advertise again, or DNS64 still answers with, stays in use
     /// without interruption.
     pub fn reconfirm(&mut self) {
+        self.reconfirm_except(None);
+    }
+
+    /// As [`Self::reconfirm`], but what `trusted` advertised holds without
+    /// confirmation.
+    fn reconfirm_except(&mut self, trusted: Option<Ipv6Addr>) {
         let now = Instant::now();
-        for advertised in &mut self.advertised {
+        for advertised in self.advertised.iter_mut().filter(|advertised| Some(advertised.router) != trusted) {
             advertised.expires = advertised.expires.min(now + RECONFIRMATION);
         }
         self.solicitations_left = SOLICITATIONS;
@@ -220,6 +226,11 @@ impl Discovery {
             // Not at once: the resolver may need the link for a moment.
             dns64.next_query = dns64.next_query.min(now + PREF64_HEAD_START);
         }
+    }
+
+    /// Whether a prefix is known without waiting for the network.
+    pub fn knows_a_prefix(&self) -> bool {
+        self.select(None).is_some()
     }
 
     /// Waits until the prefix to use is no longer `current`, and returns it
@@ -240,7 +251,7 @@ impl Discovery {
             tokio::select! {
                 received = receive(&self.socket) => {
                     if let Some((router, options)) = received? {
-                        self.note(router, &options);
+                        self.note(router, &options, current);
                     }
                 }
                 () = sleep_until(wake_up) => {}
@@ -267,16 +278,32 @@ impl Discovery {
         candidates.first().map(|&prefix| (prefix, source))
     }
 
-    /// Records the PREF64 options of one router's advertisement.
-    fn note(&mut self, router: Ipv6Addr, options: &[Pref64]) {
+    /// Records the PREF64 options of one router's advertisement, while
+    /// `current` is the prefix in use.
+    ///
+    /// A router not heard before that advertises other prefixes than the
+    /// one in use may mean another network, reached without the link going
+    /// down: the prefix in use then holds only if its routers confirm it,
+    /// as after the link came back.
+    fn note(&mut self, router: Ipv6Addr, options: &[Pref64], current: Option<Ipv6Net>) {
         let now = Instant::now();
+        let is_new = !self.advertised.iter().any(|known| known.router == router);
+        let mut recorded = false;
         for option in options {
             self.advertised.retain(|known| !(known.router == router && known.prefix == option.prefix));
             if !option.lifetime.is_zero() && self.advertised.len() < MAX_ADVERTISED {
                 self.advertised.push(Advertised { router, prefix: option.prefix, expires: now + option.lifetime });
-                // Answered.
-                self.solicitations_left = 0;
+                recorded = true;
             }
+        }
+        let has_current = |discovery: &Self| {
+            discovery.advertised.iter().any(|known| known.router == router && Some(known.prefix) == current)
+        };
+        if is_new && recorded && current.is_some() && !has_current(self) {
+            self.reconfirm_except(Some(router));
+        } else if recorded && self.advertised.iter().all(|known| known.expires > now + RECONFIRMATION) {
+            // Answered, and nothing waits for a confirmation.
+            self.solicitations_left = 0;
         }
     }
 
@@ -597,38 +624,85 @@ mod tests {
         discovery.dns64.as_mut().unwrap().prefixes = vec![net("2001:db8:64::/96")];
         assert_eq!(discovery.select(None), Some((net("2001:db8:64::/96"), Source::Dns64)));
 
-        discovery.note(router, &[option("64:ff9b::/96", 600)]);
+        discovery.note(router, &[option("64:ff9b::/96", 600)], None);
         assert_eq!(discovery.select(None), Some((net("64:ff9b::/96"), Source::RouterAdvertisement)));
         // A second prefix does not displace the one in use, whichever it is.
-        discovery.note(other, &[option("2001:db8:1::/96", 600)]);
+        discovery.note(other, &[option("2001:db8:1::/96", 600)], None);
         assert_eq!(discovery.select(Some(net("64:ff9b::/96"))).unwrap().0, net("64:ff9b::/96"));
         assert_eq!(discovery.select(Some(net("2001:db8:1::/96"))).unwrap().0, net("2001:db8:1::/96"));
         assert_eq!(discovery.select(None).unwrap().0, net("64:ff9b::/96"));
 
         // One router's withdrawal leaves the other router's prefix.
-        discovery.note(other, &[option("64:ff9b::/96", 0)]);
+        discovery.note(other, &[option("64:ff9b::/96", 0)], None);
         assert_eq!(discovery.advertised.len(), 2);
-        discovery.note(router, &[option("64:ff9b::/96", 0)]);
+        discovery.note(router, &[option("64:ff9b::/96", 0)], None);
         assert_eq!(discovery.select(Some(net("64:ff9b::/96"))).unwrap().0, net("2001:db8:1::/96"));
-        discovery.note(other, &[option("2001:db8:1::/96", 0)]);
+        discovery.note(other, &[option("2001:db8:1::/96", 0)], None);
         assert_eq!(discovery.select(None), Some((net("2001:db8:64::/96"), Source::Dns64)));
 
         // After the link came back, a prefix holds only if confirmed.
-        discovery.note(router, &[option("64:ff9b::/96", 600)]);
+        discovery.note(router, &[option("64:ff9b::/96", 600)], None);
         discovery.reconfirm();
         let soon = Instant::now() + RECONFIRMATION;
         assert!(discovery.advertised.iter().all(|advertised| advertised.expires <= soon));
         assert_eq!(discovery.solicitations_left, SOLICITATIONS);
         assert!(discovery.next_event().unwrap() <= Instant::now(), "a solicitation is due");
-        discovery.note(router, &[option("64:ff9b::/96", 600)]);
+        discovery.note(router, &[option("64:ff9b::/96", 600)], None);
         assert!(discovery.advertised.iter().all(|advertised| advertised.expires > soon), "confirmed");
         assert_eq!(discovery.solicitations_left, 0);
-        discovery.note(router, &[option("64:ff9b::/96", 0)]);
+        discovery.note(router, &[option("64:ff9b::/96", 0)], None);
 
         // The table is bounded.
         for index in 0..40u16 {
-            discovery.note(router, &[option(&format!("2001:db8:{index:x}::/96"), 600)]);
+            discovery.note(router, &[option(&format!("2001:db8:{index:x}::/96"), 600)], None);
         }
         assert_eq!(discovery.advertised.len(), MAX_ADVERTISED);
+    }
+
+    #[test]
+    fn a_new_router_with_another_prefix_asks_for_confirmation() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let _guard = runtime.enter();
+        let mut discovery = discovery(false);
+        let (router, other) = ("fe80::1".parse().unwrap(), "fe80::2".parse().unwrap());
+        let option = |prefix: &str, secs| Pref64 { prefix: net(prefix), lifetime: Duration::from_secs(secs) };
+        let current = Some(net("64:ff9b::/96"));
+        let expiry_of = |discovery: &Discovery, router: Ipv6Addr| {
+            discovery.advertised.iter().find(|known| known.router == router).unwrap().expires
+        };
+        discovery.note(router, &[option("64:ff9b::/96", 600)], None);
+        assert_eq!(discovery.solicitations_left, 0);
+
+        // Another router with the prefix in use changes nothing.
+        discovery.note(other, &[option("64:ff9b::/96", 600)], current);
+        let soon = Instant::now() + RECONFIRMATION;
+        assert!(expiry_of(&discovery, router) > soon);
+        discovery.note(other, &[option("64:ff9b::/96", 0)], current);
+
+        // One with another prefix: the one in use needs its router again.
+        discovery.note(other, &[option("2001:db8:1::/96", 600)], current);
+        let soon = Instant::now() + RECONFIRMATION;
+        assert!(expiry_of(&discovery, router) <= soon, "awaits confirmation");
+        assert!(expiry_of(&discovery, other) > soon, "the new router's holds");
+        assert_eq!(discovery.solicitations_left, SOLICITATIONS);
+        assert_eq!(discovery.select(current).unwrap().0, net("64:ff9b::/96"));
+        // The new router's answer does not end the solicitations.
+        discovery.note(other, &[option("2001:db8:1::/96", 600)], current);
+        assert_eq!(discovery.solicitations_left, SOLICITATIONS);
+        // The old router's does: both stay, as on a network with two routers.
+        discovery.note(router, &[option("64:ff9b::/96", 600)], current);
+        assert!(expiry_of(&discovery, router) > soon);
+        assert_eq!(discovery.solicitations_left, 0);
+        // Known routers do not start it again.
+        discovery.note(other, &[option("2001:db8:1::/96", 600)], current);
+        assert!(expiry_of(&discovery, router) > soon);
+
+        // Without a confirmation the old prefix goes, and the new one is used.
+        let mut discovery = self::discovery(false);
+        discovery.note(router, &[option("64:ff9b::/96", 600)], None);
+        discovery.note(other, &[option("2001:db8:1::/96", 600)], current);
+        let later = Instant::now() + RECONFIRMATION;
+        discovery.advertised.retain(|known| known.expires > later);
+        assert_eq!(discovery.select(current).unwrap().0, net("2001:db8:1::/96"));
     }
 }

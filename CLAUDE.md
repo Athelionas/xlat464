@@ -31,6 +31,7 @@ harness/run.sh bench            # benchmark against plain routing and NAT44
 harness/run.sh run CMD...       # run an ad-hoc command or script in the VM
 (cd packaging/arch && makepkg -d -f)   # the package, from the last commit (commit first)
 harness/run.sh run /work/harness/guest/package.sh   # install and test that package in the VM
+harness/run.sh units            # run that package's units under systemd, sandbox included
 ```
 
 - The toolchain is pinned to 1.98 (`rust-toolchain.toml`); aya requires at

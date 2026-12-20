@@ -18,7 +18,7 @@ use xlat464_common::{
     checksum::{self, Sum},
     header::{FragmentHeader, IcmpHeader, Ipv4Header, ToIpv6, translate_ipv4_header},
     icmp::Translation,
-    maps::{Counter, DatagramKey, DatagramState, PUNT_TO_IPV6, PuntHeader, datagram_state},
+    maps::{CLAT_GATEWAY_MAC, Counter, DatagramKey, DatagramState, PUNT_TO_IPV6, PuntHeader, datagram_state},
     proto::{
         ETH_P_IP, ETH_P_IPV6, IPPROTO_FRAGMENT, IPPROTO_ICMP, IPPROTO_UDP, IPV6_HLEN, pseudo_header_checksum_offset,
     },
@@ -76,6 +76,9 @@ pub fn run(ctx: &mut TcContext) -> Action {
         return CONTINUE;
     };
     let Some((domain, slot)) = pool_slot_of(&pkt) else {
+        if is_for_clat_gateway(&pkt) {
+            return Failure::Drop(Counter::DroppedForeignSource).egress_action();
+        }
         return CONTINUE;
     };
     translate(&pkt, domain, slot, &mut scratchpad).unwrap_or_else(Failure::egress_action)
@@ -97,6 +100,21 @@ fn pool_slot_of(pkt: &Packet) -> Option<(DomainId, u32)> {
     }
     config::domain_of_pool(u32::from_be_bytes(pkt.header(pkt.l3 + IPV4_DST_OFFSET)?))
         .filter(|(domain, _)| domain.ifindex() == pkt.ifindex())
+}
+
+/// Whether an IPv4 packet that is not translated took a CLAT's default
+/// route on Ethernet: one the host forwards without masquerading it, or
+/// sends from another address than the CLAT's. Its next hop is a
+/// placeholder, and a switch floods frames for an unknown address to every
+/// port. IPv4 of the network's own, on a dual-stack uplink, has a real next
+/// hop and passes. A layer-3 uplink has no link-layer address to tell them
+/// apart by, and its packets reach one peer only.
+#[inline(always)]
+fn is_for_clat_gateway(pkt: &Packet) -> bool {
+    config::is_clat()
+        && pkt.protocol() == ETH_P_IP
+        && pkt.has_ethernet_header()
+        && pkt.header(0) == Some(CLAT_GATEWAY_MAC)
 }
 
 #[inline(always)]

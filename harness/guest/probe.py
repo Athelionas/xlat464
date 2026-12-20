@@ -375,6 +375,9 @@ def router_advertisement(args):
     sock = socket.socket(socket.AF_INET6, socket.SOCK_RAW, socket.IPPROTO_ICMPV6)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, args.interface.encode() + b"\0")
     sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_MULTICAST_HOPS, args.hop_limit)
+    if args.source:
+        # Another router: a second link-local address of the interface.
+        sock.bind((args.source, 0, 0, socket.if_nametoindex(args.interface)))
     prefix, length = args.pref64.split("/")
     code = [96, 64, 56, 48, 40, 32].index(int(length))
     option = struct.pack("!BBH", 38, 2, (args.lifetime // 8) << 3 | code)
@@ -456,6 +459,7 @@ def main():
     p.add_argument("--interval", type=float, default=0.3)
     p.add_argument("--count", type=int, default=0)
     p.add_argument("--hop-limit", type=int, default=255)
+    p.add_argument("--source")
     p.set_defaults(run=router_advertisement)
 
     p = sub.add_parser("dns64-server")

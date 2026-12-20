@@ -957,7 +957,8 @@ test_clat_wireguard() {
 
 # The host forwards for a guest behind it (a container, a tethered device)
 # and masquerades: that traffic is translated like the host's own.
-setup_clat_forwarding() {
+# A network behind the client, which forwards for it.
+guest_network() {
     NAMESPACES+=(guest)
     ip netns add guest
     ip -n guest link set lo up
@@ -969,6 +970,10 @@ setup_clat_forwarding() {
     g ip link set eth0 up
     g ip route add default via 198.51.100.65
     c sysctl -qw net.ipv4.ip_forward=1
+}
+
+setup_clat_forwarding() {
+    guest_network
     c nft -f - <<NFT
 table ip guests {
     chain postrouting {
@@ -994,6 +999,69 @@ test_clat_forwarding() {
     ) || status=1
     clat_down
     [[ $status -eq 0 ]] || sed -E 's/2001:db8:[0-9a-f:]+/<address>/g' $CLAT_LOG
+    return $status
+}
+
+# Forwarded IPv4 that is not masqueraded cannot be translated: it is counted
+# and discarded, and no IPv4 frame leaves the uplink.
+setup_clat_unmasqueraded() { guest_network; }
+
+test_clat_unmasqueraded() {
+    clat_up || return 1
+    local status=0
+    (
+        r timeout 3 tcpdump -lni lan0 ip >/tmp/leaked.txt 2>/dev/null &
+        local capture=$!
+        sleep 0.5
+        g ping -4 -c 3 -i 0.2 -W 1 $SERVER4 >/dev/null && { echo "an unmasqueraded echo was answered"; exit 1; }
+        wait $capture
+        grep -q 'IP ' /tmp/leaked.txt && { echo "IPv4 left the uplink:"; head -3 /tmp/leaked.txt; exit 1; }
+        [[ $(clat_counter dropped_foreign_source) -ge 3 ]] || { echo "not counted"; clat_status; exit 1; }
+        # The host's own traffic is unaffected.
+        c ping -4 -c 2 -i 0.2 -W 2 $SERVER4 >/dev/null || { echo "echo from the host"; exit 1; }
+    ) || status=1
+    clat_down
+    [[ $status -eq 0 ]] || sed -E 's/2001:db8:[0-9a-f:]+/<address>/g' $CLAT_LOG
+    return $status
+}
+
+# A router not heard before that advertises another prefix may be another
+# network, reached without the link going down: the prefix in use holds
+# only if its router confirms it.
+test_clat_other_network() {
+    clat_start 'dns64 = false'
+    local status=0
+    (
+        # Each router keeps its own source address: the kernel would choose
+        # the newest for all of them.
+        local router
+        router=$(r ip -6 -o addr show dev lan0 scope link | awk '{sub(/\/.*/, "", $4); print $4; exit}')
+        advertise_prefix --source "$router"
+        local advertiser=$!
+        clat_wait 5 || { echo "no prefix from the advertisement"; exit 1; }
+        r ip -6 addr add fe80::64:b/64 dev lan0 nodad
+        r ip -6 addr add fe80::64:c/64 dev lan0 nodad
+
+        # A second router of the same network: the first one confirms.
+        r $PROBE router-advertisement --interface lan0 --source fe80::64:b --pref64 2001:db8:64:b::/96 --count 2
+        sleep 12
+        grep -q 'no longer announced' $CLAT_LOG && { echo "left a prefix its router confirmed"; exit 1; }
+        c ping -4 -c 2 -i 0.2 -W 2 $SERVER4 >/dev/null || { echo "echo next to a second router"; exit 1; }
+
+        # Another network: the first router is silent.
+        kill $advertiser
+        r $PROBE router-advertisement --interface lan0 --source fe80::64:c --pref64 2001:db8:64:c::/96 --count 2
+        local _
+        for _ in $(seq 140); do
+            grep -q 'no longer announced' $CLAT_LOG && break
+            sleep 0.1
+        done
+        grep -q 'no longer announced' $CLAT_LOG || { echo "kept the prefix of a silent router"; exit 1; }
+        clat_wait 3 || { echo "no translation with the new network's prefix"; exit 1; }
+    ) || status=1
+    clat_down
+    grep -q "2001:db8:" $CLAT_LOG && { echo "the log contains prefixes or addresses"; status=1; }
+    [[ $status -eq 0 ]] || cat $CLAT_LOG
     return $status
 }
 

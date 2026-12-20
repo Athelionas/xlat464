@@ -7,8 +7,9 @@
 # Loading eBPF programs needs real root, which the VM provides without
 # touching the host.
 #
-# Usage: harness/run.sh [--rebuild] [--cpus N] e2e|bench|shell|run [ARGS...]
+# Usage: harness/run.sh [--rebuild] [--cpus N] e2e|bench|shell|run|units [ARGS...]
 #   run: executes ARGS as a command in the VM (for debugging).
+#   units: boots systemd and tests the package's units (guest/units.sh).
 set -euo pipefail
 
 HARNESS=$(cd "$(dirname "$0")" && pwd)
@@ -27,7 +28,7 @@ while [[ $# -gt 0 ]]; do
 done
 MODE=${1:-e2e}
 shift || true
-[[ $MODE =~ ^(e2e|bench|shell|run)$ ]] || { echo "unknown mode $MODE" >&2; exit 2; }
+[[ $MODE =~ ^(e2e|bench|shell|run|units)$ ]] || { echo "unknown mode $MODE" >&2; exit 2; }
 [[ -w /dev/kvm ]] || { echo "/dev/kvm is not accessible" >&2; exit 1; }
 
 echo ">> building xlat464"

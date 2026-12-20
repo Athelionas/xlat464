@@ -36,7 +36,7 @@ programs IPv4 through the network's NAT64.
 
 ## Status
 
-The programs load and pass the verifier on Linux 7.3. All 38 end-to-end tests
+The programs load and pass the verifier on Linux 7.3. All 40 end-to-end tests
 pass in the test harness (see [Testing](#testing)), and the host-side unit
 tests pass. The translator has not yet run on production hardware.
 
@@ -102,6 +102,10 @@ the host; the installation message names the two commands for each role.
 * `harness/run.sh run /work/harness/guest/package.sh` installs the built
   package in the test VM, checks its files and units, and runs the
   end-to-end suite with the installed binary.
+* `harness/run.sh units` boots systemd in the test VM and runs both
+  installed units with their sandbox, in the namespaces of the test
+  topology: traffic through the NAT64 and the CLAT, the slow path,
+  discovery from router advertisements, `status`, and a clean stop.
 * The package is not signed. Install it only from a build you made or whose
   origin you can verify (for example a signed local repository).
 
@@ -448,19 +452,21 @@ network to be online: the daemon waits for what it needs.
 
 * Moving between two networks that give the host the same address prefix
   but have different NAT64 prefixes, without the link going down, is noticed
-  only when the old prefix's lifetime ends.
+  when a router of the new network advertises its prefix, which routers do
+  every few minutes: the old prefix then holds only if its router confirms
+  it within ten seconds. With DNS64 alone it is noticed at the next query,
+  after at most five minutes.
 * Connections through the CLAT do not survive a change of network, as with
   any change of address.
 * IPv4 that the host forwards is translated only if it is masqueraded, so
-  that it leaves from 192.0.0.1. Forwarded packets with other source
-  addresses leave the uplink untranslated, to a next hop that does not
-  exist.
+  that it leaves from 192.0.0.1. Packets with other source addresses that
+  take the CLAT's route are discarded on an Ethernet uplink and counted
+  (`dropped_foreign_source`). On a layer-3 uplink they are sent to the peer
+  untranslated.
 * On WireGuard, the peer must accept the CLAT address: its allowed
   addresses have to cover the on-link prefix, or the address is configured.
   Layer-3 uplinks carry no router advertisements, so discovery there relies
   on DNS64.
-* The systemd unit's sandbox is not exercised by the end-to-end suite, which
-  runs the daemon directly.
 
 `dist/clat.example.toml` is a complete example. The kernel settings a router
 needs (forwarding, conntrack timeouts) do not apply and are not checked.
@@ -510,6 +516,7 @@ These follow from the protocols, not from the implementation:
 ```sh
 cargo test                       # host-side unit and checksum tests
 harness/run.sh e2e               # end-to-end tests
+harness/run.sh units             # the packaged systemd units, sandbox included
 harness/run.sh bench             # benchmark
 harness/run.sh shell             # interactive shell in the test VM
 ```
@@ -533,7 +540,9 @@ are written to `harness/out/`.
 | clat_discovers_pref64 | pass |
 | clat_forwarding | pass |
 | clat_link_down | pass |
+| clat_other_network | pass |
 | clat_prefix_withdrawn | pass |
+| clat_unmasqueraded | pass |
 | clat_uplink_replaced | pass |
 | clat_waits_for_address | pass |
 | clat_waits_for_route | pass |
