@@ -75,6 +75,17 @@ makepkg --syncdeps --clean       # runs the unit tests and the stack check
 pacman -U xlat464-*.pkg.tar.zst
 ```
 
+A release is built from its tag, with the release's own version number:
+
+```sh
+git clone --branch v0.1.0 https://github.com/Athelionas/xlat464.git
+cd xlat464
+packaging/aur.sh https://github.com/Athelionas/xlat464.git
+cd packaging/aur
+makepkg --syncdeps --clean
+pacman -U xlat464-*.pkg.tar.zst
+```
+
 It installs `/usr/bin/xlat464`, both units (`xlat464-nat64.service` and
 `xlat464-clat.service`), this document and the example configurations under
 `/usr/share/doc/xlat464`, and an empty `/etc/xlat464` (mode 0700). No
