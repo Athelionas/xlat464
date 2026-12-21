@@ -173,6 +173,9 @@ harness/run.sh units            # run that package's units under systemd, sandbo
 - Any new crate, external service or download is a third-party component
   that users in regulated environments must review. Say so, and add it to the
   README section "Third-party components".
+- A change an operator can notice gets an entry in `CHANGELOG.md` under
+  "Unreleased". Releases follow the `release` skill: a pushed tag is
+  permanent.
 - Commit after each significant milestone, so that every commit is a clean
   revert point. Run `cargo fmt --all`, tests, clippy, the stack check and the e2e
   suite before committing data-path changes.
