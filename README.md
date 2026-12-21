@@ -622,25 +622,28 @@ are written to `harness/out/`.
 
 | Metric | IPv6 routing | NAT44 | ours | ours, full configuration | 464XLAT |
 |---|---|---|---|---|---|
-| TCP upload, 1 stream (GSO) [Gbit/s] | 42.3 | 39.0 (92%) | 35.4 (84%) | 33.7 (80%) | 27.5 (65%) |
-| TCP download, 1 stream (GSO) [Gbit/s] | 42.0 | 41.4 (99%) | 30.8 (73%) | 29.6 (70%) | 30.7 (73%) |
-| TCP upload, 4 streams (GSO) [Gbit/s] | 42.5 | 39.3 (92%) | 38.9 (92%) | 35.3 (83%) | 26.9 (63%) |
-| TCP upload, 1 stream, no offloads [Gbit/s] | 14.4 | 10.4 (73%) | 8.46 (59%) | 8.21 (57%) | 7.72 (54%) |
-| UDP 64-byte datagrams [Mpps] | 0.241 | 0.107 (45%) | 0.0911 (38%) | 0.0908 (38%) | 0.0813 (34%) |
-| UDP 1400-byte datagrams [Mpps] | 0.224 | 0.106 (48%) | 0.0932 (42%) | 0.0921 (41%) | 0.0799 (36%) |
-| Flood-ping RTT, lower is better [µs] | 2.30 | 2.95 | 3.15 | 3.10 | 3.20 |
+| TCP upload, 1 stream (GSO) [Gbit/s] | 44.9 | 44.7 (100%) | 38.9 (87%) | 43.7 (97%) | 27.3 (61%) |
+| TCP download, 1 stream (GSO) [Gbit/s] | 48.6 | 48.3 (99%) | 32.8 (67%) | 33.8 (69%) | 37.7 (77%) |
+| TCP upload, 4 streams (GSO) [Gbit/s] | 49.8 | 46.1 (93%) | 43.2 (87%) | 43.4 (87%) | 27.9 (56%) |
+| TCP upload, 1 stream, no offloads [Gbit/s] | 14.9 | 10.7 (72%) | 9.07 (61%) | 8.77 (59%) | 8.06 (54%) |
+| UDP 64-byte datagrams [Mpps] | 0.249 | 0.105 (42%) | 0.0923 (37%) | 0.0919 (37%) | 0.0776 (31%) |
+| UDP 1400-byte datagrams [Mpps] | 0.219 | 0.103 (47%) | 0.0930 (42%) | 0.0927 (42%) | 0.0773 (35%) |
+| Flood-ping RTT, lower is better [µs] | 2.20 | 2.35 | 3.00 | 3.05 | 3.40 |
 
 "Full configuration" is the same client with 8 LAN interfaces and 16
 translations configured. Interfaces, prefixes and pools are found through
 maps, whatever their number, and its results are within the run-to-run
-variation of the single-translation case.
+variation of the single-translation case (which is also why one figure of
+it can exceed the single translation's). A build with the earlier
+lookups, which compared one entry after another, measured alternately with
+this one, differed by no more than that variation in either configuration.
 
 "464XLAT" is the client's IPv4 traffic translated twice: by this translator
 as a CLAT on the client, and by it again as the NAT64 on the router. Compare
 it with NAT44, which the same IPv4 traffic would otherwise take, and with
 "ours", which is the second of its two translations alone. The CLAT costs a
 download nothing measurable and an upload, which it translates on the
-sending side, about a fifth.
+sending side, between a fifth and a third.
 
 Percentages are relative to plain IPv6 routing. NAT44 (forwarding with
 masquerade) is the cost a translator adds to at best. Absolute figures vary
