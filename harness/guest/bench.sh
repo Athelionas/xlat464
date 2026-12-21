@@ -5,12 +5,13 @@
 #   ipv6-routing  plain IPv6 forwarding, no translation (upper bound)
 #   nat44         IPv4 client, masquerade only (the IPv4 half of NAT64)
 #   ours          this translator
-#   ours-full     this translator with 8 LAN interfaces and 16 translations,
-#                 the measured one last: the longest configuration lookups
+#   ours-full     this translator with 8 LAN interfaces and 16 translations:
+#                 whether a larger configuration costs anything
 #   clat          464XLAT: the client's IPv4 through this translator as a
 #                 CLAT on the client and as the NAT64 on the router
 #   baseline      as ours, with another build of the translator (-b), to
 #                 compare two builds in one session; not run by default
+#   baseline-full as ours-full, with that other build
 #
 # A scenario named more than once is measured that often, and all its runs
 # count: "baseline ours baseline ours" interleaves two builds.
@@ -55,7 +56,7 @@ target_of() {
 translator_of() {
     case $1 in
         ours) echo "$1" ;;
-        ours-full | clat | baseline) echo ours ;;
+        ours-full | clat | baseline | baseline-full) echo ours ;;
         *) echo none ;;
     esac
 }
@@ -170,13 +171,13 @@ run_scenario() {
     translator=$(translator_of "$scenario")
     echo "== $scenario → $target"
     XLAT464=$OURS
-    if [[ $scenario == baseline ]]; then
+    if [[ $scenario == baseline* ]]; then
         [[ -x $BASELINE ]] || { echo "baseline needs -b BINARY"; return; }
         XLAT464=$BASELINE
     fi
     reset_settings
     topology_up
-    [[ $scenario != ours-full ]] || full_configuration
+    [[ $scenario != *-full ]] || full_configuration
     write_config
     if ! translator_up "$translator" >/tmp/translator.log 2>&1; then
         cat /tmp/translator.log

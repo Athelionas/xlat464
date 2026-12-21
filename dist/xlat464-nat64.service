@@ -17,7 +17,12 @@ RestartSec=5s
 # Loading and attaching TC programs, routes and neighbour entries.
 CapabilityBoundingSet=CAP_BPF CAP_NET_ADMIN CAP_PERFMON
 NoNewPrivileges=yes
-# Everything read-only except /dev, /proc and /sys (map pins in /sys/fs/bpf).
+# Everything read-only except /dev, /proc and /sys (map pins in /sys/fs/bpf)
+# and the directory in which the daemon records its process for
+# `xlat464 reload`. Preserved: other instances record theirs there too.
+RuntimeDirectory=xlat464
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes

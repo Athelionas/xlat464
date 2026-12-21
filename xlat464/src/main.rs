@@ -70,6 +70,15 @@ enum Command {
         #[arg(short, long)]
         config: Option<PathBuf>,
     },
+    /// Ask the running translator to start again in place: with the
+    /// configuration as it is now and, after an upgrade, the new version.
+    /// A NAT64 keeps its bindings. Same as SIGHUP, after validating the
+    /// configuration here.
+    Reload {
+        /// Default: /etc/xlat464/nat64.toml, or /etc/xlat464/clat.toml if only that exists.
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+    },
     /// Show counters and bindings of the running translator.
     Status {
         /// Default: /etc/xlat464/nat64.toml, or /etc/xlat464/clat.toml if only that exists.
@@ -114,6 +123,13 @@ fn main() -> Result<()> {
             sysctl::check(&config)?;
             println!("configuration and kernel settings are valid");
             Ok(())
+        }
+        Command::Reload { config } => {
+            // The translator checks the same before it gives anything up;
+            // here the result is in front of whoever asked.
+            let config = load(config)?;
+            sysctl::check(&config)?;
+            status::reload(&config)
         }
         Command::Status { config } => status::print(&load(config)?),
     }
@@ -234,6 +250,7 @@ async fn present_interfaces(config: &Config, handle: &Handle) -> (Option<Config>
 async fn run_nat64(config: &Config, stop: &mut StopSignals, kept: &mut Vec<Kept>) -> Result<()> {
     let (connection, handle, _) = rtnetlink::new_connection().context("opening a netlink socket")?;
     tokio::spawn(connection);
+    let _presence = status::Presence::announce(config);
     let mut reported = Vec::new();
     loop {
         let (active, missing) = present_interfaces(config, &handle).await;

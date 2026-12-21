@@ -1,5 +1,6 @@
 //! `xlat464 status`: counters and bindings of the running translator, read
-//! from its pinned maps.
+//! from its pinned maps. Also where a running translator is found
+//! ([`state_file`]), which `xlat464 reload` needs.
 
 use std::{
     fs::{self, DirBuilder, OpenOptions},
@@ -10,20 +11,24 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use aya::maps::{Array, Map, MapData, PerCpuArray};
+use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
 use xlat464_common::maps::{Binding, Counter, map};
 
 use crate::{clock, config::Config};
 
-/// Where running CLATs say what they are doing ([`state_file`]). The
-/// systemd unit provides it (`RuntimeDirectory`).
+/// Where running translators say what they are doing ([`state_file`]). The
+/// systemd units provide it (`RuntimeDirectory`).
 const STATE_DIR: &str = "/run/xlat464";
+/// The state of a NAT64, which waits for nothing `status` could not read
+/// from its maps.
+const RUNNING: &str = "running";
 /// The state of a CLAT that translates; any other is something it waits for.
 pub const TRANSLATING: &str = "translating this host's IPv4 traffic";
 
-/// The file in which the CLAT of `config` describes its state: one per
-/// instance, which its TAP device's name identifies.
+/// The file in which the translator of `config` records its process and
+/// its state: one per instance, which its TAP device's name identifies.
 pub fn state_file(config: &Config) -> PathBuf {
     Path::new(STATE_DIR).join(format!("{}.state", config.tap_name))
 }
@@ -41,10 +46,68 @@ pub fn write_state(file: &Path, state: &str) -> io::Result<()> {
 /// The state a running CLAT recorded; `None` if there is none, or the
 /// process that wrote it is gone.
 fn read_state(file: &Path) -> Option<String> {
+    let (pid, state) = read_record(file)?;
+    Path::new("/proc").join(pid.to_string()).exists().then_some(state)
+}
+
+/// Process and state as recorded in `file`.
+fn read_record(file: &Path) -> Option<(u32, String)> {
     let text = fs::read_to_string(file).ok()?;
     let (pid, state) = text.split_once('\n')?;
-    let pid: u32 = pid.parse().ok()?;
-    Path::new("/proc").join(pid.to_string()).exists().then(|| state.trim_end().to_owned())
+    Some((pid.parse().ok()?, state.trim_end().to_owned()))
+}
+
+/// The record of a running NAT64, removed when dropped. Without it the
+/// translator works all the same; only `xlat464 reload` does not find it.
+pub struct Presence(PathBuf);
+
+impl Presence {
+    pub fn announce(config: &Config) -> Self {
+        let file = state_file(config);
+        if let Err(error) = write_state(&file, RUNNING) {
+            log::warn!("writing {}: {error}; `xlat464 reload` will not find this translator", file.display());
+        }
+        Self(file)
+    }
+}
+
+impl Drop for Presence {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// Asks the running translator of `config` to start again in place
+/// (SIGHUP). The caller has validated the configuration.
+pub fn reload(config: &Config) -> Result<()> {
+    let file = state_file(config);
+    let (pid, _) = read_record(&file)
+        .with_context(|| format!("no running translator recorded in {} (root reads it)", file.display()))?;
+    let process = i32::try_from(pid).ok().and_then(Pid::from_raw).context("invalid process id recorded")?;
+    // Held from here on: the signal reaches this process or none, also if
+    // its id is given to another in the meantime.
+    let handle = pidfd_open(process, PidfdFlags::empty()).context("the recorded translator no longer runs")?;
+    // A record left behind by a crash may name a process of another program.
+    let name = |pid: &str| fs::read_to_string(Path::new("/proc").join(pid).join("comm"));
+    let (theirs, ours) = (name(&pid.to_string()).context("the recorded translator no longer runs")?, name("self")?);
+    ensure!(theirs == ours, "process {pid} is not a translator; {} is stale", file.display());
+    // SIGHUP ends a process that does not handle it, as a version from
+    // before reloading existed does not.
+    let status = fs::read_to_string(Path::new("/proc").join(pid.to_string()).join("status"))?;
+    ensure!(catches_hangup(&status), "the running translator is of a version that cannot reload: restart it instead");
+    pidfd_send_signal(&handle, Signal::HUP).context("signalling the translator")?;
+    println!("reload requested from process {pid}; its log reports what was kept");
+    Ok(())
+}
+
+/// Whether the process with this `/proc/<pid>/status` handles SIGHUP,
+/// signal 1: the lowest bit of the mask of caught signals.
+fn catches_hangup(status: &str) -> bool {
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("SigCgt:"))
+        .and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok())
+        .is_some_and(|mask| mask & 1 != 0)
 }
 
 /// Prints the status; a closed output (`xlat464 status | head`) is not an error.
@@ -119,6 +182,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tells_whether_a_process_handles_hangup() {
+        assert!(catches_hangup("Name:\txlat464\nSigIgn:\t0000000000001000\nSigCgt:\t0000000000004003\n"));
+        assert!(!catches_hangup("Name:\txlat464\nSigCgt:\t0000000000004002\n"));
+        assert!(!catches_hangup("Name:\txlat464\n"));
+        // This test process installs no handler for it.
+        assert!(!catches_hangup(&fs::read_to_string("/proc/self/status").unwrap()));
+    }
+
+    #[test]
     fn a_state_is_read_back_while_its_writer_lives() {
         let file = std::env::temp_dir().join(format!("xlat464-state-{}", std::process::id()));
         assert_eq!(read_state(&file), None);
@@ -129,8 +201,10 @@ mod tests {
         // Left behind by a process that no longer exists.
         fs::write(&file, format!("{}\nwaiting\n", u32::MAX)).unwrap();
         assert_eq!(read_state(&file), None);
+        assert_eq!(read_record(&file), Some((u32::MAX, "waiting".to_owned())));
         fs::write(&file, "not a state file").unwrap();
         assert_eq!(read_state(&file), None);
+        assert_eq!(read_record(&file), None);
         fs::remove_file(&file).unwrap();
     }
 }

@@ -12,13 +12,13 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use aya::{
     Ebpf, EbpfLoader,
-    maps::{Array, HashMap, LpmTrie, Map, MapData, MapError, Queue, RingBuf, lpm_trie::Key},
+    maps::{Array, ArrayOfMaps, HashMap, LpmTrie, Map, MapData, MapError, Queue, RingBuf, lpm_trie::Key},
     programs::{LinkOrder, SchedClassifier, TcAttachType, tc::TcAttach},
 };
 use log::{info, warn};
 use xlat464_common::maps::{
-    BINDING_STATIC, Binding, ClatSettings, ClientKey, Domain, LanInterface, MAX_DOMAINS, MAX_INTERFACES,
-    MAX_ON_LINK_PREFIXES, SOURCE_KEY_IFINDEX_BITS, SourceKey, global, map, program, source_key,
+    ALLOWED_SOURCES_PER_INTERFACE, BINDING_STATIC, Binding, ClatSettings, ClientKey, Domain, MAX_ON_LINK_PREFIXES,
+    PoolKey, SOURCE_KEY_IFINDEX_BITS, SourceKey, global, map, program, source_key,
 };
 
 use crate::{
@@ -147,7 +147,10 @@ impl Datapath {
         clat_address: Option<Ipv6Addr>,
         kept: &[Kept],
     ) -> Result<Started> {
-        let mut ebpf = load(config, lan, clat_address)?;
+        let domains = domains(config, lan)?;
+        let mut ebpf = load(config, lan, &domains, clat_address)?;
+        // Before anything is attached: the programs find nothing otherwise.
+        describe(&mut ebpf, &domains, lan)?;
         // Pinned first: the binding maps are taken out of `ebpf` below.
         let pins = Pins::create(&ebpf, config.pin_dir.clone())?;
         let table = BindingTable::initialise(&mut ebpf, config, kept)?;
@@ -165,48 +168,37 @@ impl Datapath {
 }
 
 /// The data path's view of the configured domains.
-fn domains(config: &Config, lan: &Lan) -> Result<[Domain; MAX_DOMAINS]> {
-    let mut domains = [Domain::default(); MAX_DOMAINS];
+fn domains(config: &Config, lan: &Lan) -> Result<Vec<Domain>> {
     if let Some(clat) = &config.clat {
         // A CLAT's only domain: the NAT64 prefix on the uplink, no pool.
         let uplink = lan.interfaces().first().context("no uplink")?;
         let prefix = clat.nat64_prefix()?;
-        domains[0] = Domain {
+        return Ok(vec![Domain {
             prefix: prefix.addr.octets(),
             prefix_len: prefix.len.into(),
             ifindex: uplink.index,
             ..Domain::default()
-        };
+        }]);
     }
-    for ((domain, translation), slot_base) in domains.iter_mut().zip(&config.translations).zip(config.slot_bases()) {
-        *domain = Domain {
-            prefix: translation.prefix.addr.octets(),
-            prefix_len: translation.prefix.len.into(),
-            pool_base: translation.pool.addr.into(),
-            pool_size: translation.pool.size(),
-            slot_base,
-            allow_non_global: translation.allow_non_global.into(),
-            ifindex: lan.of(translation)?.index,
-        };
-    }
-    Ok(domains)
+    (0..)
+        .zip(&config.translations)
+        .zip(config.slot_bases())
+        .map(|((index, translation), slot_base)| {
+            Ok(Domain {
+                prefix: translation.prefix.addr.octets(),
+                prefix_len: translation.prefix.len.into(),
+                pool_base: translation.pool.addr.into(),
+                pool_size: translation.pool.size(),
+                slot_base,
+                allow_non_global: translation.allow_non_global.into(),
+                ifindex: lan.of(translation)?.index,
+                index,
+            })
+        })
+        .collect()
 }
 
-/// The data path's view of the LAN interfaces.
-fn interfaces(lan: &Lan) -> Result<([LanInterface; MAX_INTERFACES], u32)> {
-    let configured = lan.interfaces();
-    ensure!(configured.len() <= MAX_INTERFACES, "at most {MAX_INTERFACES} LAN interfaces are supported");
-    let mut interfaces = [LanInterface::default(); MAX_INTERFACES];
-    for (entry, interface) in interfaces.iter_mut().zip(configured) {
-        *entry = LanInterface { ifindex: interface.index, link_header_len: interface.link_header_len };
-    }
-    Ok((interfaces, configured.len() as u32))
-}
-
-fn load(config: &Config, lan: &Lan, clat_address: Option<Ipv6Addr>) -> Result<Ebpf> {
-    let domains = domains(config, lan)?;
-    let (interfaces, interface_count) = interfaces(lan)?;
-    let domain_count = if config.clat.is_some() { 1 } else { config.translations.len() as u32 };
+fn load(config: &Config, lan: &Lan, domains: &[Domain], clat_address: Option<Ipv6Addr>) -> Result<Ebpf> {
     ensure!(config.clat.is_some() == clat_address.is_some(), "a CLAT needs its IPv6 address, and only a CLAT");
     let clat = clat_address.map_or_else(ClatSettings::default, |address| ClatSettings {
         enabled: 1,
@@ -215,19 +207,65 @@ fn load(config: &Config, lan: &Lan, clat_address: Option<Ipv6Addr>) -> Result<Eb
     });
     // A map cannot be empty; a CLAT has no bindings.
     let total_slots = config.total_slots().max(1);
-    let mut loader = EbpfLoader::new();
-    loader
-        .override_global(global::DOMAINS, &domains, true)
-        .override_global(global::DOMAIN_COUNT, &domain_count, true)
-        .override_global(global::INTERFACES, &interfaces, true)
-        .override_global(global::INTERFACE_COUNT, &interface_count, true)
+    let domain_count = u32::try_from(domains.len()).context("too many translations")?;
+    let interface_count = u32::try_from(lan.interfaces().len()).context("too many interfaces")?;
+    let allowed_sources = interface_count.checked_mul(ALLOWED_SOURCES_PER_INTERFACE).context("too many interfaces")?;
+    EbpfLoader::new()
         .override_global(global::CLAT, &clat, true)
         .map_max_entries(map::FORWARD, total_slots)
-        .map_max_entries(map::BINDINGS, total_slots);
-    for (name, translation) in map::FREE_SLOTS.iter().zip(&config.translations) {
-        loader.map_max_entries(name, translation.pool.size());
+        .map_max_entries(map::BINDINGS, total_slots)
+        .map_max_entries(map::DOMAINS, domain_count)
+        .map_max_entries(map::PREFIXES, domain_count)
+        .map_max_entries(map::POOLS, domain_count)
+        .map_max_entries(map::FREE_SLOTS, domain_count)
+        .map_max_entries(map::INTERFACES, interface_count)
+        .map_max_entries(map::ALLOWED_SOURCES, allowed_sources)
+        .load(EBPF_OBJECT)
+        .context("loading the eBPF object")
+}
+
+/// Tells the programs about the LAN interfaces and the domains: which
+/// domain a NAT64 prefix on an interface, and a pool, belong to. A CLAT's
+/// programs take its only domain by index.
+fn describe(ebpf: &mut Ebpf, domains: &[Domain], lan: &Lan) -> Result<()> {
+    let mut interfaces: HashMap<_, u32, u32> = map_of(ebpf, map::INTERFACES)?;
+    for interface in lan.interfaces() {
+        interfaces.insert(&interface.index, &interface.link_header_len, 0)?;
     }
-    loader.load(EBPF_OBJECT).context("loading the eBPF object")
+    let mut by_index: Array<_, Domain> = map_of(ebpf, map::DOMAINS)?;
+    for domain in domains {
+        by_index.set(domain.index, domain, 0)?;
+    }
+    // A CLAT's domain has no pool, and is not looked up.
+    let domains = domains.iter().filter(|domain| domain.pool_size != 0);
+    let mut prefixes: LpmTrie<_, SourceKey, u32> = map_of(ebpf, map::PREFIXES)?;
+    for domain in domains.clone() {
+        let prefix = Key::new(SOURCE_KEY_IFINDEX_BITS + domain.prefix_len, source_key(domain.ifindex, &domain.prefix));
+        prefixes.insert(&prefix, &domain.index, 0)?;
+    }
+    let mut pools: LpmTrie<_, PoolKey, u32> = map_of(ebpf, map::POOLS)?;
+    for domain in domains {
+        let pool = Key::new(32 - domain.pool_size.trailing_zeros(), domain.pool_base.to_be_bytes());
+        pools.insert(&pool, &domain.index, 0)?;
+    }
+    Ok(())
+}
+
+/// Creates the free-slot queue of every domain, as long as its pool, and
+/// hands them to the programs.
+fn free_slot_queues(ebpf: &mut Ebpf, config: &Config) -> Result<Vec<Queue<MapData, u32>>> {
+    if config.clat.is_some() {
+        return Ok(Vec::new());
+    }
+    let mut by_domain: ArrayOfMaps<_, Queue<MapData, u32>> = map_of(ebpf, map::FREE_SLOTS)?;
+    (0..)
+        .zip(&config.translations)
+        .map(|(index, translation)| {
+            let queue = Queue::create(translation.pool.size(), 0).context("creating a queue of free addresses")?;
+            by_domain.set(index, &queue, 0)?;
+            Ok(queue)
+        })
+        .collect()
 }
 
 impl BindingTable {
@@ -237,10 +275,7 @@ impl BindingTable {
         let mut table = Self {
             forward: take_map(ebpf, map::FORWARD)?,
             bindings: take_map(ebpf, map::BINDINGS)?,
-            free_slots: map::FREE_SLOTS[..config.translations.len()]
-                .iter()
-                .map(|name| take_map(ebpf, name))
-                .collect::<Result<_>>()?,
+            free_slots: free_slot_queues(ebpf, config)?,
         };
         let now = clock::monotonic_coarse_ns();
         let mut is_taken = vec![false; config.total_slots() as usize];
@@ -300,10 +335,9 @@ impl BindingTable {
 
     /// Returns a slot to its domain's free queue.
     pub fn free(&mut self, domain: u32, slot: u32) -> Result<(), MapError> {
-        let queue = self
-            .free_slots
-            .get_mut(domain as usize)
-            .ok_or(MapError::OutOfBounds { index: domain, max_entries: MAX_DOMAINS as u32 })?;
+        let max_entries = self.free_slots.len() as u32;
+        let queue =
+            self.free_slots.get_mut(domain as usize).ok_or(MapError::OutOfBounds { index: domain, max_entries })?;
         queue.push(&slot, 0)
     }
 }
@@ -319,6 +353,13 @@ fn restorable(config: &Config, binding: &Kept) -> Option<PoolSlot> {
     let is_allowed =
         config.allow_on_link || config.allowed_sources.iter().any(|prefix| prefix.contains(binding.client));
     (is_assignable && is_allowed).then_some(found)
+}
+
+/// A map the programs keep using: it stays in `ebpf`, because the programs
+/// are loaded later and refer to it by its file descriptor.
+fn map_of<'a, T: TryFrom<&'a mut Map, Error = MapError>>(ebpf: &'a mut Ebpf, name: &str) -> Result<T> {
+    let map = ebpf.map_mut(name).with_context(|| format!("missing map {name}"))?;
+    T::try_from(map).with_context(|| format!("map {name} has an unexpected type"))
 }
 
 fn take_map<T: TryFrom<Map, Error = aya::maps::MapError>>(ebpf: &mut Ebpf, name: &str) -> Result<T> {

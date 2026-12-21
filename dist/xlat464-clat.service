@@ -21,6 +21,8 @@ NoNewPrivileges=yes
 # and the directory in which the daemon tells `xlat464 status` its state.
 RuntimeDirectory=xlat464
 RuntimeDirectoryMode=0700
+# Other instances record their state there too.
+RuntimeDirectoryPreserve=yes
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes

@@ -18,8 +18,7 @@ Arguments after `bench` go to `harness/guest/bench.sh`:
 
 - **Scenarios:** `ipv6-routing` (upper bound), `nat44` (forwarding with
   masquerade: the realistic target), `ours`, `ours-full` (8 LAN interfaces
-  and 16 translations, the measured one last: the cost of the longest
-  configuration lookups), `clat` (464XLAT: a CLAT on the
+  and 16 translations: the cost of a larger configuration), `clat` (464XLAT: a CLAT on the
   client in front of the NAT64). `baseline` with `-b BINARY` measures another
   build; name scenarios repeatedly to interleave them
   (`-b /work/harness/out/old baseline ours baseline ours`).

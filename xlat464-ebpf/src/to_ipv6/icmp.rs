@@ -46,7 +46,7 @@ pub fn translate_informational(pkt: &Packet, packet: &Ipv4Packet) -> Result<()> 
     let ipv6 = translate_ipv4_header(
         &packet.header,
         &ToIpv6 {
-            src: &addresses::ipv6_source(packet.header.src, packet.domain),
+            src: &addresses::ipv6_source(packet.header.src, &packet.domain),
             dst: &packet.client,
             next_header: IPPROTO_ICMPV6,
             payload_len: len,
@@ -79,11 +79,11 @@ pub fn punt_error(pkt: &Packet, packet: &Ipv4Packet) -> Result<Action> {
     if quoted.version() != 4 || quoted.fragment().is_some_and(|fragment| !fragment.is_first()) {
         return Err(Failure::MALFORMED);
     }
-    let (quoted_src, quoted_dst) = addresses::ipv6_quoted(quoted, packet.domain)?;
+    let (quoted_src, quoted_dst) = addresses::ipv6_quoted(quoted, &packet.domain)?;
     let header = PuntHeader {
         direction: PUNT_TO_IPV6,
         len: 0,
-        src: addresses::ipv6_source(packet.header.src, packet.domain),
+        src: addresses::ipv6_source(packet.header.src, &packet.domain),
         dst: packet.client,
         quoted_src,
         quoted_dst,
@@ -126,7 +126,7 @@ fn plan_error(pkt: &Packet, packet: &Ipv4Packet, rewrite: &mut IcmpErrorRewrite<
     }
 
     // The quoted packet travelled the other way.
-    let (quoted_src, quoted_dst) = addresses::ipv6_quoted(quoted, packet.domain)?;
+    let (quoted_src, quoted_dst) = addresses::ipv6_quoted(quoted, &packet.domain)?;
     rewrite.quoted = translate_ipv4_header(
         quoted,
         &ToIpv6 {
@@ -158,7 +158,7 @@ fn plan_error(pkt: &Packet, packet: &Ipv4Packet, rewrite: &mut IcmpErrorRewrite<
     rewrite.outer = translate_ipv4_header(
         &packet.header,
         &ToIpv6 {
-            src: &addresses::ipv6_source(packet.header.src, packet.domain),
+            src: &addresses::ipv6_source(packet.header.src, &packet.domain),
             dst: &packet.client,
             next_header: IPPROTO_ICMPV6,
             payload_len: icmp_len,

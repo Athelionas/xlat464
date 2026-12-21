@@ -36,7 +36,7 @@ programs IPv4 through the network's NAT64.
 
 ## Status
 
-The programs load and pass the verifier on Linux 7.3. All 43 end-to-end tests
+The programs load and pass the verifier on Linux 7.3. All 44 end-to-end tests
 pass in the test harness (see [Testing](#testing)), and the host-side unit
 tests pass. The translator has not yet run on production hardware.
 
@@ -46,7 +46,7 @@ tests pass. The translator has not yet run on production hardware.
 * bpffs mounted at `/sys/fs/bpf`.
 * The `tun` module, for the slow path (loaded on demand by systemd's static
   device nodes on most distributions).
-* LAN interfaces: up to eight, each Ethernet or a layer-3 device such as
+* LAN interfaces: any number, each Ethernet or a layer-3 device such as
   WireGuard or PPP, each with its own pool (see
   [Several LAN interfaces](#several-lan-interfaces)).
 * Build: Rust 1.98 or later with the standard library's sources (`rust-src`),
@@ -107,7 +107,9 @@ the host; the installation message names the two commands for each role.
   `BUILDDIR` and `PACKAGER` in `makepkg.conf` if that matters.
 * An upgrade does not touch a running translator; pacman reports which
   service still runs the previous version. `systemctl reload` then starts
-  the new version in place, and clients keep their connections.
+  the new version in place, and clients keep their connections. The
+  exception is an upgrade from 0.1.0, which cannot reload: it must be
+  restarted, and pacman says so.
 * After a manual installation, remove `/usr/local/bin/xlat464` and the units
   in `/etc/systemd/system`: both take precedence over the package's files.
   `/etc/xlat464` is kept as it is.
@@ -131,7 +133,7 @@ before anything in the kernel is changed. The main rules:
 |---|---|
 | `interface` | The LAN interface the clients are connected to. At the top level it is the default for every `[[translation]]` that names none; a section can name its own. Up to 8 interfaces in total. |
 | `tap_name` | Name of the slow path's TAP device, `xlat464-slow` by default. Must not be a LAN interface. |
-| `[[translation]]` | 1–16 sections, each with a `prefix` and a `pool` for one interface. Pools must not overlap. Prefixes must not overlap on the same interface; different interfaces may use the same prefix. |
+| `[[translation]]` | One or more sections, each with a `prefix` and a `pool` for one interface. Their number is limited only by memory and by the daemon's open files, one per section (1024 by default under systemd). Pools must not overlap. Prefixes must not overlap on the same interface; different interfaces may use the same prefix. |
 | `prefix` | Length 32/40/48/56/64/96. Bits 64–71 must be zero. |
 | `pool` | /16 to /32. Must not contain loopback, link-local, multicast or reserved addresses. The first and the last address of a pool are never assigned (except in a /31 or /32), because some hosts and firewalls refuse a peer whose address looks like a network or broadcast address: a /24 serves 254 clients. |
 | `allow_non_global` | Per section. Only allowed with a network-specific prefix (RFC 6052 §3.1). |
@@ -495,6 +497,7 @@ needs (forwarding, conntrack timeouts) do not apply and are not checked.
 
 ```sh
 xlat464 status      # counters and active bindings
+xlat464 reload      # start again in place, keeping the bindings
 journalctl -u xlat464-nat64
 ```
 
@@ -510,7 +513,8 @@ Counters distinguish **rejected** packets from **dropped** ones:
 `dropped_slow_path_busy` those lost because its queue was full. The daemon
 logs a summary of the slow path's results when it stops.
 
-`systemctl reload xlat464-nat64` (SIGHUP) starts the daemon again in place:
+`xlat464 reload`, `systemctl reload xlat464-nat64` or SIGHUP starts the
+daemon again in place:
 it reads the configuration as it is then, and executes its program file,
 which after an upgrade is the new version. The clients of a NAT64 keep
 their pool addresses, and with them their connections; translation pauses
@@ -518,6 +522,11 @@ for a fraction of a second. A binding is not kept if its pool address is
 no longer in a pool, or its client no longer in `allowed_sources`. If the
 configuration is not valid, the daemon says so and translates on as before.
 The bindings pass from the old process to the new one in memory only.
+`xlat464 reload` validates the configuration itself first and reports what
+is wrong with it on the terminal; the other two leave that to the daemon's
+log. It finds the daemon through the process ID the daemon records in
+`/run/xlat464` (root only), and signals it only if that process is still a
+translator.
 `systemctl restart`, like a stop, discards them: clients then get new pool
 addresses, and connections through the translator break.
 
@@ -587,6 +596,7 @@ are written to `harness/out/`.
 | icmp_error_extension_to_ipv6 | pass |
 | lan_appears_later | pass |
 | lan_replaced | pass |
+| many_sections | pass |
 | mixed_lans | pass |
 | network_manager | pass |
 | on_link_sources | pass |
@@ -621,10 +631,9 @@ are written to `harness/out/`.
 | Flood-ping RTT, lower is better [µs] | 2.30 | 2.95 | 3.15 | 3.10 | 3.20 |
 
 "Full configuration" is the same client with 8 LAN interfaces and 16
-translations configured, the measured one last, so that every packet takes the
-longest interface and translation lookups. Its results are within the
-run-to-run variation of the single-translation case, except for a few per cent
-on offloaded TCP uploads.
+translations configured. Interfaces, prefixes and pools are found through
+maps, whatever their number, and its results are within the run-to-run
+variation of the single-translation case.
 
 "464XLAT" is the client's IPv4 traffic translated twice: by this translator
 as a CLAT on the client, and by it again as the NAT64 on the router. Compare

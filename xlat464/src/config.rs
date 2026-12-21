@@ -16,7 +16,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use xlat464_common::{
     addr::{self, WELL_KNOWN_PREFIX, WELL_KNOWN_PREFIX_LEN},
-    maps::{self, MAX_DOMAINS, MAX_INTERFACES},
+    maps,
 };
 
 /// Smallest pool: a /16 (65 536 addresses) bounds map sizes and the time an
@@ -42,12 +42,12 @@ const MAX_INTERFACE_NAME_LEN: usize = 15;
 /// A validated configuration.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
-    /// The LAN interfaces the translations serve, 1 to [`MAX_INTERFACES`],
+    /// The LAN interfaces the translations serve, at least one,
     /// in order of first use.
     pub interfaces: Vec<String>,
     /// Name of the slow path's TAP device.
     pub tap_name: String,
-    /// One to [`MAX_DOMAINS`] translation domains, in configuration order.
+    /// The translation domains, at least one, in configuration order.
     pub translations: Vec<Translation>,
     /// Client prefixes translated for, on every LAN interface.
     pub allowed_sources: Vec<Ipv6Net>,
@@ -298,7 +298,6 @@ impl RawConfig {
                 allow_non_global: raw.allow_non_global,
             });
         }
-        ensure!(interfaces.len() <= MAX_INTERFACES, "at most {MAX_INTERFACES} LAN interfaces are supported");
         if let Some(default) = &self.interface {
             ensure!(
                 interfaces.contains(default),
@@ -404,10 +403,7 @@ fn validate_pin_dir(pin_dir: &Path) -> Result<()> {
 }
 
 fn validate_translations(translations: &[Translation]) -> Result<()> {
-    ensure!(
-        (1..=MAX_DOMAINS).contains(&translations.len()),
-        "between 1 and {MAX_DOMAINS} [[translation]] sections are required"
-    );
+    ensure!(!translations.is_empty(), "at least one [[translation]] section is required");
     for (index, translation) in translations.iter().enumerate() {
         validate_prefix(&translation.prefix)?;
         validate_pool(&translation.pool)?;
@@ -724,12 +720,14 @@ mod tests {
         // The same prefix twice on one interface is ambiguous; pools never overlap.
         assert!(format!("{VALID}{}", WIREGUARD.replace("wg0", "lan0")).parse::<Config>().is_err());
         assert!(format!("{VALID}{}", WIREGUARD.replace("10.66.0.0/24", "10.64.0.0/25")).parse::<Config>().is_err());
-        let too_many: String = (0..=MAX_INTERFACES)
+        // Their number is not limited.
+        let many: String = (0..100)
             .map(|index| {
                 WIREGUARD.replace("wg0", &format!("wg{index}")).replace("10.66.0", &format!("10.{}.0", 70 + index))
             })
             .collect();
-        assert!(format!("{VALID}{too_many}").parse::<Config>().is_err());
+        let many: Config = format!("{VALID}{many}").parse().unwrap();
+        assert_eq!((many.interfaces.len(), many.translations.len()), (101, 101));
     }
 
     #[test]
@@ -748,15 +746,15 @@ mod tests {
         assert!(overlap.parse::<Config>().is_err(), "pools");
         let overlap = format!("{VALID}{}", SECOND.replace("2001:db8:64::/96", "64:ff9b::/96"));
         assert!(overlap.parse::<Config>().is_err(), "prefixes");
-        let too_many: String = (0..MAX_DOMAINS)
+        let many: String = (0..100)
             .map(|index| {
                 WIREGUARD
                     .replace("wg0", "lan0")
-                    .replace("64:ff9b::/96", &format!("2001:db8:{index:x}::/96"))
+                    .replace("64:ff9b::/96", &format!("2001:db8:64:{index:x}::/96"))
                     .replace("10.66.0", &format!("10.{}.0", 70 + index))
             })
             .collect();
-        assert!(format!("{VALID}{too_many}").parse::<Config>().is_err(), "too many");
+        assert_eq!(format!("{VALID}{many}").parse::<Config>().unwrap().translations.len(), 101);
     }
 
     #[test]

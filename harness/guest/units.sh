@@ -62,6 +62,10 @@ if eventually sh -c "ip -n router route show $POOL | grep -q ."; then
     check systemctl reload xlat464-nat64
     check eventually sh -c "journalctl -u xlat464-nat64 -o cat | grep -q 'kept 1 of 1 binding'"
     check eventually c ping -6 -c 1 -W 1 $SERVER6
+    # The command finds the unit's daemon through its runtime directory.
+    check xlat464 reload
+    check eventually sh -c "test \$(journalctl -u xlat464-nat64 -o cat | grep -c 'kept 1 of 1 binding') -eq 2"
+    check eventually c ping -6 -c 1 -W 1 $SERVER6
     check test "$(bindings)" = "$before"
     check test "$(systemctl show -P MainPID xlat464-nat64)" = "$process"
 else

@@ -15,14 +15,13 @@ use xlat464_common::{
     checksum,
     header::{Fragment, IcmpHeader, Ipv4Header, Ipv6Header, ToIpv4, may_be_fragmented, translate_ipv6_header},
     icmp::Translation,
-    maps::{Counter, PUNT_TO_IPV4, PuntHeader},
+    maps::{Counter, Domain, PUNT_TO_IPV4, PuntHeader},
     proto::{ETH_P_IP, ETH_P_IPV6, IPPROTO_ICMPV6, IPPROTO_UDP, IPV4_HLEN, IPV6_HLEN, pseudo_header_checksum_offset},
 };
 
 pub use self::payload::Payload;
 use crate::{
-    addresses,
-    config::{self, DomainId},
+    addresses, config,
     maps::Scratchpad,
     outcome::{Action, CONTINUE, Failure, Result, SHOT},
     packet::Packet,
@@ -35,7 +34,7 @@ const IPV6_DST_OFFSET: usize = 24;
 /// The IPv6 packet being translated, as established by [`classify`].
 pub struct Ipv6Packet {
     /// The domain whose prefix the destination lies in.
-    pub domain: DomainId,
+    pub domain: Domain,
     pub header: Ipv6Header,
     pub payload: Payload,
     /// The IPv4 address embedded in the destination.
@@ -72,22 +71,22 @@ pub fn run(ctx: &mut TcContext) -> Action {
 /// on the interface it arrived on. This runs for
 /// every packet entering the interface, so it reads as little as possible.
 #[inline(always)]
-fn domain_of_destination(pkt: &Packet) -> Option<DomainId> {
+fn domain_of_destination(pkt: &Packet) -> Option<&'static Domain> {
     if pkt.protocol() != ETH_P_IPV6 {
         return None;
     }
     let dst = pkt.header(pkt.l3 + IPV6_DST_OFFSET)?;
     if config::is_clat() {
         // As a CLAT: what is addressed to the CLAT address.
-        return (dst == config::clat_ipv6()).then_some(DomainId::CLAT);
+        return if dst == config::clat_ipv6() { config::clat_domain() } else { None };
     }
     config::domain_of_prefix(pkt.ifindex(), &dst)
 }
 
 #[inline(always)]
-fn translate(pkt: &Packet, domain: DomainId, scratchpad: &mut Scratchpad) -> Result<Action> {
+fn translate(pkt: &Packet, domain: &Domain, scratchpad: &mut Scratchpad) -> Result<Action> {
     let packet = scratchpad.ipv6_packet.get()?;
-    packet.domain = domain;
+    packet.domain = *domain;
     match classify(pkt, packet)? {
         Kind::SlowPath => return punt(pkt, packet),
         Kind::Transport => translate_transport(pkt, packet),
@@ -107,7 +106,7 @@ fn classify(pkt: &Packet, packet: &mut Ipv6Packet) -> Result<Kind> {
         return Err(Failure::MALFORMED);
     }
     packet.payload = Payload::parse(pkt, &packet.header)?;
-    packet.dst = addresses::ipv4_destination(&packet.header.dst, packet.domain)?;
+    packet.dst = addresses::ipv4_destination(&packet.header.dst, &packet.domain)?;
     if packet.payload.protocol != IPPROTO_ICMPV6 {
         return Ok(Kind::Transport);
     }
@@ -123,7 +122,7 @@ fn classify(pkt: &Packet, packet: &mut Ipv6Packet) -> Result<Kind> {
 /// Gives the packet to the slow path, with the client's pool address.
 #[inline(never)]
 fn punt(pkt: &Packet, packet: &Ipv6Packet) -> Result<Action> {
-    let src = addresses::ipv4_source(&packet.header.src, packet.domain)?;
+    let src = addresses::ipv4_source(&packet.header.src, &packet.domain)?;
     let mut header = PuntHeader { direction: PUNT_TO_IPV4, ..PuntHeader::default() };
     header.src[..4].copy_from_slice(&src);
     header.dst[..4].copy_from_slice(&packet.dst);
@@ -136,7 +135,7 @@ fn punt(pkt: &Packet, packet: &Ipv6Packet) -> Result<Action> {
 fn translate_transport(pkt: &Packet, packet: &Ipv6Packet) -> Result<()> {
     let ipv6 = &packet.header;
     let payload = &packet.payload;
-    let src = addresses::ipv4_source(&ipv6.src, packet.domain)?;
+    let src = addresses::ipv4_source(&ipv6.src, &packet.domain)?;
     let ipv4 = translate_ipv6_header(
         ipv6,
         &ToIpv4 {

@@ -13,12 +13,20 @@ Changes that are not released yet are collected under "Unreleased".
   they appear; clients keep their pool addresses. A configured interface
   that does not exist is now a warning at start, not an error.
 
+- The limits of 8 LAN interfaces and 16 `[[translation]]` sections are
+  gone. The data path finds an interface, a prefix and a pool through maps
+  instead of comparing one after another. Throughput is unchanged within
+  the variation between benchmark runs, for one section as for sixteen.
+
 ### Added
 
-- `systemctl reload` (SIGHUP) starts the daemon again in place, with the
-  current configuration and, after an upgrade, the new version. The clients
-  of a NAT64 keep their pool addresses and connections. The units gained
-  `ExecReload`.
+- `xlat464 reload` and `systemctl reload` (SIGHUP) start the daemon again
+  in place, with the current configuration and, after an upgrade, the new
+  version. The clients of a NAT64 keep their pool addresses and
+  connections. The units gained `ExecReload`, and the NAT64 unit a runtime
+  directory (`/run/xlat464`) for the daemon's process record: installations
+  that copied the unit by hand should copy it again. A translator of
+  version 0.1.0 cannot reload and must be restarted once: SIGHUP ends it.
 
 ## 0.1.0
 

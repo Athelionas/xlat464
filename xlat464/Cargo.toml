@@ -16,7 +16,7 @@ log = "0.4"
 xlat464-common = { workspace = true, features = ["user"] }
 netlink-packet-route = "0.26"
 rtnetlink = "0.19"
-rustix = { version = "1", features = ["fs", "rand", "time"] }
+rustix = { version = "1", features = ["fs", "process", "rand", "time"] }
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["macros", "net", "rt", "signal", "time"] }
 toml = "1"

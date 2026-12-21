@@ -338,9 +338,9 @@ test_lan_appears_later() {
     c ping -6 -c 2 -i 0.2 -W 2 $SERVER6 >/dev/null || { echo "Ethernet client, afterwards"; return 1; }
 }
 
-# SIGHUP: the daemon starts again in place with the configuration as it is
-# then, and the clients keep their pool addresses. A configuration it could
-# not start with changes nothing.
+# `xlat464 reload` and SIGHUP: the daemon starts again in place with the
+# configuration as it is then, and the clients keep their pool addresses. A
+# configuration it could not start with changes nothing.
 test_reload() {
     c ping -6 -c 2 -i 0.2 -W 2 $SERVER6 >/dev/null || return 1
     local before
@@ -353,13 +353,15 @@ prefix = "2001:db8:65::/96"
 pool = "10.65.0.0/24"
 allow_non_global = true
 TOML
-    kill -HUP $TRANSLATOR_PID
+    r "$XLAT464" reload --config $CONFIG >/dev/null || { echo "the reload command"; return 1; }
     eventually 10 sh -c "ip -n router route show 10.65.0.0/24 | grep -q ." || { echo "the new translation is not there"; return 1; }
     kill -0 $TRANSLATOR_PID 2>/dev/null || { echo "another process"; return 1; }
     eventually 5 c ping -6 -c 1 -W 1 $SERVER6 || { echo "echo after the reload"; return 1; }
     [[ $(bindings) == "$before" ]] || { echo "bindings changed: $(bindings), before: $before"; return 1; }
 
+    # Refused by the command, and by the daemon if signalled all the same.
     echo 'pool = "not a pool"' >>$CONFIG
+    r "$XLAT464" reload --config $CONFIG >/dev/null 2>&1 && { echo "reload accepted an invalid configuration"; return 1; }
     kill -HUP $TRANSLATOR_PID
     sleep 1
     kill -0 $TRANSLATOR_PID 2>/dev/null || { echo "stopped at an invalid configuration"; return 1; }
@@ -367,6 +369,55 @@ TOML
     # `status` reads the file too.
     cp /tmp/before-reload.toml $CONFIG
     [[ $(bindings) == "$before" ]] || { echo "bindings changed by a refused reload"; return 1; }
+    # No translator of that name: nothing is signalled.
+    sed 's/^pin_dir/tap_name = "xlat464-none"\npin_dir/' $CONFIG >/tmp/other.toml
+    r "$XLAT464" reload --config /tmp/other.toml >/dev/null 2>&1 && { echo "reload found another instance"; return 1; }
+    # The record goes with the daemon.
+    translator_down ours
+    ! ls /run/xlat464/*.state >/dev/null 2>&1 || { echo "the process record was left behind"; return 1; }
+}
+
+# More interfaces and sections than a handful: 20 interfaces with two
+# sections each before the client's own, which is the last one. Each
+# section has its own queue of free addresses.
+setup_many_sections() {
+    local i
+    for i in $(seq 10 29); do
+        r ip link add idle$i type dummy
+        r ip link set idle$i up
+        EARLIER_TRANSLATIONS+="
+[[translation]]
+interface = \"idle$i\"
+prefix = \"$PREFIX/$PREFIX_LEN\"
+pool = \"10.1$i.0.0/24\"
+
+[[translation]]
+interface = \"idle$i\"
+prefix = \"2001:db8:46::/96\"
+pool = \"10.2$i.0.0/24\"
+allow_non_global = true
+"
+    done
+    EXTRA_CONFIG="
+[[translation]]
+prefix = \"2001:db8:46::/96\"
+pool = \"10.65.0.0/24\"
+allow_non_global = true"
+}
+
+test_many_sections() {
+    c ping -6 -c 2 -i 0.2 -W 2 $SERVER6 >/dev/null || { echo "first prefix"; return 1; }
+    c ping -6 -c 2 -i 0.2 -W 2 -s 3000 $SERVER6 >/dev/null || { echo "first prefix, fragmented"; return 1; }
+    local hex status
+    hex=$(printf '%02x%02x:%02x%02x' ${SERVER4//./ })
+    c ping -6 -c 2 -i 0.2 -W 2 2001:db8:46::$hex >/dev/null || { echo "second prefix"; return 1; }
+    # An address of each of the client's two pools, none of the others'.
+    status=$(bindings)
+    [[ $(wc -l <<<"$status") -eq 2 ]] || { echo "bindings: $status"; return 1; }
+    grep -q '^10\.64\.0\.' <<<"$status" && grep -q '^10\.65\.0\.' <<<"$status" || { echo "pools: $status"; return 1; }
+    s $PROBE tcp-server --bind $SERVER4 &
+    sleep 0.3
+    c $PROBE tcp-transfer $SERVER6 --size $((4 << 20))
 }
 
 # Two LANs at once, each with its own pool for the same prefix: Ethernet and

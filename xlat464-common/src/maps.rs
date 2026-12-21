@@ -4,8 +4,9 @@
 //! # Translation domains
 //!
 //! A domain pairs a NAT64 prefix on one LAN interface with an IPv4 pool (and
-//! a policy for non-global destinations). Up to [`MAX_DOMAINS`] domains are
-//! served at once; the interface an IPv6 packet arrives on and the prefix of
+//! a policy for non-global destinations). Any number of domains is served
+//! at once, found through maps ([`map::PREFIXES`], [`map::POOLS`]) and not by
+//! comparing one after another: the interface an IPv6 packet arrives on and the prefix of
 //! its destination select the domain on the way out, the pool of an IPv4
 //! destination on the way back. A pool belongs to one interface, so the
 //! kernel routes it there and knows that interface's MTU for it.
@@ -19,7 +20,8 @@
 //!
 //! * [`map::FORWARD`]: hash `(IPv6 address, domain) → slot`, for IPv6 → IPv4.
 //! * [`map::BINDINGS`]: array `slot → Binding`, for IPv4 → IPv6.
-//! * [`map::FREE_SLOTS`]: one FIFO queue of unused slots per domain. The
+//! * [`map::FREE_SLOTS`]: one FIFO queue of unused slots per domain, in an
+//!   array of maps. The
 //!   data path pops slots in O(1); the control plane expires idle bindings
 //!   and pushes their slots back, so the least recently freed address is
 //!   reused last.
@@ -35,25 +37,19 @@
 pub mod map {
     pub const FORWARD: &str = "FORWARD";
     pub const BINDINGS: &str = "BINDINGS";
-    /// One queue per domain, indexed like [`super::Domain`]s.
-    pub const FREE_SLOTS: [&str; super::MAX_DOMAINS] = [
-        "FREE_SLOTS_0",
-        "FREE_SLOTS_1",
-        "FREE_SLOTS_2",
-        "FREE_SLOTS_3",
-        "FREE_SLOTS_4",
-        "FREE_SLOTS_5",
-        "FREE_SLOTS_6",
-        "FREE_SLOTS_7",
-        "FREE_SLOTS_8",
-        "FREE_SLOTS_9",
-        "FREE_SLOTS_10",
-        "FREE_SLOTS_11",
-        "FREE_SLOTS_12",
-        "FREE_SLOTS_13",
-        "FREE_SLOTS_14",
-        "FREE_SLOTS_15",
-    ];
+    /// Array of queues: the free slots of each domain, by domain index.
+    /// The control plane creates the queues, one per domain.
+    pub const FREE_SLOTS: &str = "FREE_SLOTS";
+    /// Array of [`super::Domain`]s, by domain index.
+    pub const DOMAINS: &str = "DOMAINS";
+    /// Longest-prefix-match trie: [`super::SourceKey`] of a NAT64 prefix on
+    /// a LAN interface → domain index.
+    pub const PREFIXES: &str = "PREFIXES";
+    /// Longest-prefix-match trie: pool ([`super::PoolKey`]) → domain index.
+    pub const POOLS: &str = "POOLS";
+    /// Hash: index of a LAN interface → length of its link-layer header,
+    /// 14 (Ethernet) or 0 (layer-3 devices such as WireGuard or PPP).
+    pub const INTERFACES: &str = "INTERFACES";
     pub const ALLOWED_SOURCES: &str = "ALLOWED_SOURCES";
     pub const STATS: &str = "STATS";
     /// Ring buffer of [`super::PuntRecord`]s for the slow path.
@@ -64,15 +60,6 @@ pub mod map {
 
 /// Read-only globals the loader sets before the programs are verified.
 pub mod global {
-    /// `[Domain; MAX_DOMAINS]`; entries from `DOMAIN_COUNT` on are unused.
-    pub const DOMAINS: &str = "DOMAINS";
-    /// `u32`: number of configured domains, 1 to `MAX_DOMAINS`.
-    pub const DOMAIN_COUNT: &str = "DOMAIN_COUNT";
-    /// `[LanInterface; MAX_INTERFACES]`; entries from `INTERFACE_COUNT` on
-    /// are unused.
-    pub const INTERFACES: &str = "INTERFACES";
-    /// `u32`: number of configured LAN interfaces, 1 to `MAX_INTERFACES`.
-    pub const INTERFACE_COUNT: &str = "INTERFACE_COUNT";
     /// [`super::ClatSettings`].
     pub const CLAT: &str = "CLAT";
 }
@@ -85,27 +72,24 @@ pub mod program {
     pub const INJECT: &str = "xlat464_inject";
 }
 
-/// Maximum number of translation domains. A power of two, so that indices
-/// can be masked rather than bounds-checked in the data path.
-pub const MAX_DOMAINS: usize = 16;
-
-/// Maximum number of LAN interfaces served at once.
-pub const MAX_INTERFACES: usize = 8;
-
 /// Maximum number of configured allowed-source prefixes.
 pub const MAX_ALLOWED_SOURCES: u32 = 64;
 
 /// Maximum number of on-link prefixes followed per LAN interface.
 pub const MAX_ON_LINK_PREFIXES: u32 = 16;
 
-/// Capacity of [`map::ALLOWED_SOURCES`]: its entries are per interface, so a
-/// configured prefix takes one entry on every interface.
-pub const ALLOWED_SOURCES_ENTRIES: u32 = (MAX_ALLOWED_SOURCES + MAX_ON_LINK_PREFIXES) * MAX_INTERFACES as u32;
+/// Capacity of [`map::ALLOWED_SOURCES`] for each LAN interface: its entries
+/// are per interface, so a configured prefix takes one on every interface.
+pub const ALLOWED_SOURCES_PER_INTERFACE: u32 = MAX_ALLOWED_SOURCES + MAX_ON_LINK_PREFIXES;
 
-/// Key data of [`map::ALLOWED_SOURCES`], a longest-prefix-match trie: the
-/// interface index, then the IPv6 address. A prefix of length `n` on an
-/// interface has the key length [`SOURCE_KEY_IFINDEX_BITS`]` + n`.
+/// Key data of [`map::ALLOWED_SOURCES`] and [`map::PREFIXES`],
+/// longest-prefix-match tries: the interface index, then the IPv6 address.
+/// A prefix of length `n` on an interface has the key length
+/// [`SOURCE_KEY_IFINDEX_BITS`]` + n`.
 pub type SourceKey = [u8; 20];
+
+/// Key data of [`map::POOLS`]: an IPv4 address in network byte order.
+pub type PoolKey = [u8; 4];
 
 /// Bits of a [`SourceKey`] taken by the interface index.
 pub const SOURCE_KEY_IFINDEX_BITS: u32 = 32;
@@ -128,7 +112,8 @@ pub const BINDING_ACTIVE: u32 = 1 << 0;
 /// Configured statically; never expired.
 pub const BINDING_STATIC: u32 = 1 << 1;
 
-/// A translation domain, as the data path sees it.
+/// A translation domain, as the data path sees it: the value of
+/// [`map::DOMAINS`].
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Domain {
@@ -148,6 +133,58 @@ pub struct Domain {
     /// The LAN interface whose clients the domain serves, and to which its
     /// pool is routed.
     pub ifindex: u32,
+    /// The domain's own index in [`map::DOMAINS`].
+    pub index: u32,
+}
+
+impl Domain {
+    /// The IPv6 representation of an IPv4 address in this domain.
+    #[inline(always)]
+    pub fn embed(&self, ipv4: [u8; 4]) -> [u8; 16] {
+        crate::addr::embed(&self.prefix, self.prefix_len, ipv4)
+    }
+
+    /// The IPv4 address embedded in a translated IPv6 address.
+    #[inline(always)]
+    pub fn extract(&self, ipv6: &[u8; 16]) -> [u8; 4] {
+        crate::addr::extract(ipv6, self.prefix_len)
+    }
+
+    /// Whether `ipv6` lies inside this domain's prefix.
+    #[inline(always)]
+    pub fn contains(&self, ipv6: &[u8; 16]) -> bool {
+        crate::addr::has_prefix(ipv6, &self.prefix, self.prefix_len)
+    }
+
+    /// Pool address of one of this domain's slots.
+    #[inline(always)]
+    pub const fn pool_address(&self, slot: u32) -> [u8; 4] {
+        self.pool_base.wrapping_add(slot.wrapping_sub(self.slot_base)).to_be_bytes()
+    }
+
+    /// The slot of a pool address of this domain.
+    #[inline(always)]
+    pub const fn slot_of(&self, ipv4: u32) -> Option<u32> {
+        let offset = ipv4.wrapping_sub(self.pool_base);
+        if offset < self.pool_size { Some(self.slot_base.wrapping_add(offset)) } else { None }
+    }
+
+    /// Whether `slot` belongs to this domain; guards map accesses.
+    #[inline(always)]
+    pub const fn owns_slot(&self, slot: u32) -> bool {
+        slot.wrapping_sub(self.slot_base) < self.pool_size
+    }
+
+    /// IPv4 destinations IPv6 clients must not reach through this domain:
+    /// unroutable ranges and, unless explicitly allowed, non-global
+    /// addresses (RFC 6052 §3.1). The last rule also keeps clients away from
+    /// the router's private IPv4 networks. Pool addresses are allowed under
+    /// the same rules: clients reach each other through them (hairpinning).
+    #[inline(always)]
+    pub const fn is_forbidden_destination(&self, ipv4: [u8; 4]) -> bool {
+        let ipv4 = u32::from_be_bytes(ipv4);
+        crate::addr::is_unroutable_ipv4(ipv4) || (self.allow_non_global == 0 && crate::addr::is_non_global_ipv4(ipv4))
+    }
 }
 
 /// The customer-side translator (CLAT, RFC 6877) the programs act as when
@@ -163,16 +200,6 @@ pub struct ClatSettings {
     pub ipv4: [u8; 4],
     /// The IPv6 address that represents it on the uplink.
     pub ipv6: [u8; 16],
-}
-
-/// A LAN interface, as the data path sees it.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct LanInterface {
-    pub ifindex: u32,
-    /// Length of the link-layer header: 14 (Ethernet) or 0 (layer-3 devices
-    /// such as WireGuard or PPP).
-    pub link_header_len: u32,
 }
 
 /// Source address of the Ethernet frames the slow path writes to its TAP
@@ -419,8 +446,6 @@ mod pod {
     unsafe impl aya::Pod for super::Domain {}
     // SAFETY: as above.
     unsafe impl aya::Pod for super::ClientKey {}
-    // SAFETY: as above.
-    unsafe impl aya::Pod for super::LanInterface {}
     // SAFETY: `repr(C)`, integers and byte arrays only, no padding.
     unsafe impl aya::Pod for super::ClatSettings {}
 }
@@ -428,6 +453,42 @@ mod pod {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_domain_numbers_its_pool_addresses() {
+        let domain = Domain {
+            prefix: [0x00, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            prefix_len: 96,
+            pool_base: u32::from_be_bytes([10, 65, 0, 0]),
+            pool_size: 512,
+            slot_base: 256,
+            allow_non_global: 0,
+            ifindex: 2,
+            index: 1,
+        };
+        assert_eq!(domain.slot_of(u32::from_be_bytes([10, 65, 0, 0])), Some(256));
+        assert_eq!(domain.slot_of(u32::from_be_bytes([10, 65, 1, 255])), Some(767));
+        assert_eq!(domain.slot_of(u32::from_be_bytes([10, 65, 2, 0])), None);
+        assert_eq!(domain.slot_of(u32::from_be_bytes([10, 64, 255, 255])), None);
+        assert_eq!(domain.pool_address(767), [10, 65, 1, 255]);
+        assert!(domain.owns_slot(256) && domain.owns_slot(767));
+        assert!(!domain.owns_slot(255) && !domain.owns_slot(768));
+
+        let embedded = domain.embed([192, 0, 2, 33]);
+        assert_eq!(embedded[12..], [192, 0, 2, 33]);
+        assert!(domain.contains(&embedded));
+        assert_eq!(domain.extract(&embedded), [192, 0, 2, 33]);
+        let mut other = embedded;
+        other[3] = 0x9c;
+        assert!(!domain.contains(&other));
+
+        // Non-global destinations need the domain's permission; unroutable
+        // ones are never reached.
+        assert!(domain.is_forbidden_destination([10, 0, 0, 1]));
+        assert!(!domain.is_forbidden_destination([8, 8, 8, 8]));
+        assert!(!Domain { allow_non_global: 1, ..domain }.is_forbidden_destination([10, 0, 0, 1]));
+        assert!(Domain { allow_non_global: 1, ..domain }.is_forbidden_destination([127, 0, 0, 1]));
+    }
 
     #[test]
     fn punt_header_parses_what_the_data_path_writes() {

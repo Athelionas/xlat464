@@ -75,11 +75,20 @@ harness/run.sh units            # run that package's units under systemd, sandbo
   error to the sender, and the IPv4 stack then abandons the remaining
   fragments of a datagram; use `outcome::consumed_on_egress()` for packets
   that must disappear quietly.
-- **Load-time configuration** is `.rodata` globals (`DOMAINS`, `DOMAIN_COUNT`,
-  `INTERFACES`, `INTERFACE_COUNT`), read through `config::setting`
-  (`read_volatile`) so the compiler does not fold the defaults. Domain and
-  interface indices are masked with `& (MAX_DOMAINS - 1)` and
-  `& (MAX_INTERFACES - 1)`.
+- **Configuration** reaches the programs in two ways. The role is a
+  `.rodata` global (`CLAT`), read through `config::setting`
+  (`read_volatile`) so the compiler does not fold the default; the verifier
+  prunes the other role's branches. Domains and LAN interfaces are in maps
+  (`DOMAINS`, `PREFIXES`, `POOLS`, `INTERFACES`, and the array of queues
+  `FREE_SLOTS`) that the loader sizes, and fills before it attaches
+  anything: their number is not limited, and no lookup may become a loop
+  over them. The loader keeps those maps in the `Ebpf` object
+  (`datapath::map_of`): programs are loaded at attach time and refer to
+  maps by file descriptor, so a map taken out and dropped before that
+  fails the load.
+- **A map value pointer does not survive** a return from a non-inlined
+  function (the verifier sees a scalar) nor a round trip through a map.
+  The packet records therefore hold a copy of their `Domain`.
 - **Never assume an Ethernet header:** use `pkt.l3` for the network-header
   offset and `pkt.protocol()` (`skb->protocol`) for the EtherType. The link
   header length is per interface (`config::link_header_len_of(ifindex)`, 0 on

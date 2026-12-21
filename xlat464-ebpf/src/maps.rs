@@ -1,23 +1,24 @@
-//! Map definitions. Sizes depending on the pool are placeholders that the
-//! loader overrides; see `xlat464_common::maps` for the binding model.
+//! Map definitions. Sizes depending on the configuration are placeholders
+//! that the loader overrides; see `xlat464_common::maps` for the binding
+//! model.
 
 use core::marker::PhantomData;
 
 use aya_ebpf::{
-    macros::map,
-    maps::{Array, HashMap, LpmTrie, LruHashMap, PerCpuArray, Queue, RingBuf},
+    btf_maps,
+    macros::{btf_map, map},
+    maps::{Array, HashMap, LpmTrie, LruHashMap, PerCpuArray, RingBuf},
     programs::TcContext,
 };
 use xlat464_common::{
     header::{Ipv4Header, Ipv6Header},
     maps::{
-        ALLOWED_SOURCES_ENTRIES, Binding, ClientKey, Counter, DatagramKey, DatagramState, MAX_DOMAINS, PUNT_RING_SIZE,
-        SourceKey,
+        ALLOWED_SOURCES_PER_INTERFACE, Binding, ClientKey, Counter, DatagramKey, DatagramState, Domain, PUNT_RING_SIZE,
+        PoolKey, SourceKey,
     },
 };
 
 use crate::{
-    config::DomainId,
     icmp_error::IcmpErrorRewrite,
     outcome::{Failure, Result},
     to_ipv4::Ipv6Packet,
@@ -25,7 +26,6 @@ use crate::{
 };
 
 const DEFAULT_POOL_SIZE: u32 = 256;
-const _: () = assert!(MAX_DOMAINS == 16, "one FREE_SLOTS queue per domain");
 
 #[map]
 pub static FORWARD: HashMap<ClientKey, u32> = HashMap::with_max_entries(DEFAULT_POOL_SIZE, 0);
@@ -33,33 +33,32 @@ pub static FORWARD: HashMap<ClientKey, u32> = HashMap::with_max_entries(DEFAULT_
 #[map]
 pub static BINDINGS: Array<Binding> = Array::with_max_entries(DEFAULT_POOL_SIZE, 0);
 
-/// Declares the free-slot queue of every domain, sized by the loader, and
-/// [`free_slots`]. A map in a map would need the daemon to create the inner
-/// maps; static queues keep the loader simple.
-macro_rules! free_slot_queues {
-    ($($index:literal => $name:ident,)+) => {
-        $(
-            #[map]
-            pub static $name: Queue<u32> = Queue::with_max_entries(1, 0);
-        )+
+/// The free-slot queue of every domain, by domain index. The control plane
+/// creates the queues, each as long as its pool, and puts them here.
+#[btf_map]
+pub static FREE_SLOTS: btf_maps::ArrayOfMaps<btf_maps::Queue<u32, 1>, 1> = btf_maps::ArrayOfMaps::new();
 
-        /// The free-slot queue of a domain.
-        #[inline(always)]
-        pub fn free_slots(domain: DomainId) -> &'static Queue<u32> {
-            match domain.index() {
-                $($index => &$name,)+
-                _ => &FREE_SLOTS_0,
-            }
-        }
-    };
+/// The free-slot queue of a domain.
+#[inline(always)]
+pub fn free_slots(domain: &Domain) -> Option<&'static btf_maps::Queue<u32, 1>> {
+    FREE_SLOTS.get(domain.index)
 }
 
-free_slot_queues! {
-    0 => FREE_SLOTS_0, 1 => FREE_SLOTS_1, 2 => FREE_SLOTS_2, 3 => FREE_SLOTS_3,
-    4 => FREE_SLOTS_4, 5 => FREE_SLOTS_5, 6 => FREE_SLOTS_6, 7 => FREE_SLOTS_7,
-    8 => FREE_SLOTS_8, 9 => FREE_SLOTS_9, 10 => FREE_SLOTS_10, 11 => FREE_SLOTS_11,
-    12 => FREE_SLOTS_12, 13 => FREE_SLOTS_13, 14 => FREE_SLOTS_14, 15 => FREE_SLOTS_15,
-}
+/// The configured domains, by index.
+#[map]
+pub static DOMAINS: Array<Domain> = Array::with_max_entries(1, 0);
+
+/// NAT64 prefix on a LAN interface → domain index.
+#[map]
+pub static PREFIXES: LpmTrie<SourceKey, u32> = LpmTrie::with_max_entries(1, 0);
+
+/// Pool → domain index.
+#[map]
+pub static POOLS: LpmTrie<PoolKey, u32> = LpmTrie::with_max_entries(1, 0);
+
+/// Index of a LAN interface → length of its link-layer header.
+#[map]
+pub static INTERFACES: HashMap<u32, u32> = HashMap::with_max_entries(1, 0);
 
 #[map]
 pub static PUNT: RingBuf = RingBuf::with_byte_size(PUNT_RING_SIZE, 0);
@@ -73,7 +72,7 @@ pub static PUNTED_DATAGRAMS: LruHashMap<DatagramKey, DatagramState> = LruHashMap
 /// Client prefixes that may be given a binding, per LAN interface
 /// (`xlat464_common::maps::SourceKey`). The daemon keeps it up to date.
 #[map]
-pub static ALLOWED_SOURCES: LpmTrie<SourceKey, u8> = LpmTrie::with_max_entries(ALLOWED_SOURCES_ENTRIES, 0);
+pub static ALLOWED_SOURCES: LpmTrie<SourceKey, u8> = LpmTrie::with_max_entries(ALLOWED_SOURCES_PER_INTERFACE, 0);
 
 #[map]
 pub static STATS: PerCpuArray<u64> = PerCpuArray::with_max_entries(Counter::COUNT, 0);

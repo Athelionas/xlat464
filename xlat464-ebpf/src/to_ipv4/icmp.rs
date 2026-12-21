@@ -59,7 +59,7 @@ fn untranslatable_message() -> Failure {
 pub fn translate_informational(pkt: &Packet, packet: &Ipv6Packet) -> Result<()> {
     let ipv6 = &packet.header;
     let payload = &packet.payload;
-    let src = addresses::ipv4_source(&ipv6.src, packet.domain)?;
+    let src = addresses::ipv4_source(&ipv6.src, &packet.domain)?;
     let ipv4 = translate_ipv6_header(
         ipv6,
         &ToIpv4 {
@@ -98,9 +98,9 @@ pub fn punt_error(pkt: &Packet, packet: &Ipv6Packet) -> Result<Action> {
     if quoted.version() != 6 {
         return Err(Failure::MALFORMED);
     }
-    let (quoted_src, quoted_dst) = addresses::ipv4_quoted(quoted, packet.domain)?;
+    let (quoted_src, quoted_dst) = addresses::ipv4_quoted(quoted, &packet.domain)?;
     let mut header = PuntHeader { direction: PUNT_TO_IPV4, ..PuntHeader::default() };
-    header.src[..4].copy_from_slice(&addresses::ipv4_error_source(&packet.header.src, packet.domain));
+    header.src[..4].copy_from_slice(&addresses::ipv4_error_source(&packet.header.src, &packet.domain));
     header.dst[..4].copy_from_slice(&packet.dst);
     header.quoted_src[..4].copy_from_slice(&quoted_src);
     header.quoted_dst[..4].copy_from_slice(&quoted_dst);
@@ -141,7 +141,7 @@ fn plan_error(pkt: &Packet, packet: &Ipv6Packet, rewrite: &mut IcmpErrorRewrite<
     }
 
     // The quoted packet travelled the other way.
-    let (quoted_src, quoted_dst) = addresses::ipv4_quoted(quoted, packet.domain)?;
+    let (quoted_src, quoted_dst) = addresses::ipv4_quoted(quoted, &packet.domain)?;
     rewrite.quoted = translate_ipv6_header(
         quoted,
         &ToIpv4 {
@@ -175,7 +175,7 @@ fn plan_error(pkt: &Packet, packet: &Ipv6Packet, rewrite: &mut IcmpErrorRewrite<
     rewrite.outer = translate_ipv6_header(
         &packet.header,
         &ToIpv4 {
-            src: addresses::ipv4_error_source(&packet.header.src, packet.domain),
+            src: addresses::ipv4_error_source(&packet.header.src, &packet.domain),
             dst: packet.dst,
             protocol: IPPROTO_ICMP,
             payload_len: icmp_len,
