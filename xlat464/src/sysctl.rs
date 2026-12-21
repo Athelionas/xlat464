@@ -20,7 +20,13 @@ pub fn check(config: &Config) -> Result<()> {
     // Translated packets are forwarded as IPv4 from and to the LANs.
     require_enabled("net/ipv4/conf/all/forwarding")?;
     for interface in &config.interfaces {
-        require_enabled(&format!("net/ipv4/conf/{interface}/forwarding"))?;
+        // An interface that does not exist is waited for: tunnel and PPP
+        // interfaces come and go.
+        if !exists(interface)? {
+            warn!("interface {interface} does not exist: nothing is translated on it until it does");
+            continue;
+        }
+        check_interface(interface)?;
         if read(&format!("net/ipv6/conf/{interface}/forwarding"))? != Some(1) {
             warn!(
                 "IPv6 forwarding is disabled on {interface}: rejected packets will be dropped without an ICMPv6 error"
@@ -30,11 +36,22 @@ pub fn check(config: &Config) -> Result<()> {
     check_conntrack_timeouts(config.mapping_timeout)
 }
 
+/// Whether the kernel has settings for `interface`: whether it exists.
+fn exists(interface: &str) -> Result<bool> {
+    Ok(read(&format!("net/ipv4/conf/{interface}/forwarding"))?.is_some())
+}
+
+/// What a LAN interface of a NAT64 needs: translated packets are forwarded
+/// as IPv4 from and to it.
+pub fn check_interface(interface: &str) -> Result<()> {
+    require_enabled(&format!("net/ipv4/conf/{interface}/forwarding"))
+}
+
 fn require_enabled(name: &str) -> Result<()> {
     match read(name)? {
         Some(1) => Ok(()),
         Some(_) => bail!("sysctl {} must be 1", name.replace('/', ".")),
-        None => bail!("sysctl {} does not exist; is the interface name right?", name.replace('/', ".")),
+        None => bail!("sysctl {} does not exist", name.replace('/', ".")),
     }
 }
 

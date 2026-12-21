@@ -7,6 +7,9 @@ After=network.target
 Type=exec
 ExecStartPre=/usr/local/bin/xlat464 check --config /etc/xlat464/clat.toml
 ExecStart=/usr/local/bin/xlat464 run --config /etc/xlat464/clat.toml
+# Starts again in place with the configuration as it is then; a NAT64 keeps
+# its bindings, so clients keep their connections.
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=5s
 

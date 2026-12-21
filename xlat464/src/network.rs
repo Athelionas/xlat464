@@ -311,6 +311,8 @@ pub enum Change {
     Removed(Removed),
     /// An address was added to or removed from some interface.
     Addresses,
+    /// An interface was created, removed or changed.
+    Links,
 }
 
 /// Notifications of [`Change`]s.
@@ -325,7 +327,12 @@ impl Changes {
     pub fn listen() -> Result<Self> {
         let (mut connection, handle, messages) =
             rtnetlink::new_connection().context("opening a netlink socket for notifications")?;
-        let groups = RTMGRP_IPV4_ROUTE | RTMGRP_IPV6_ROUTE | RTMGRP_NEIGH | RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR;
+        let groups = RTMGRP_IPV4_ROUTE
+            | RTMGRP_IPV6_ROUTE
+            | RTMGRP_NEIGH
+            | RTMGRP_IPV4_IFADDR
+            | RTMGRP_IPV6_IFADDR
+            | RTMGRP_LINK;
         connection
             .socket_mut()
             .socket_mut()
@@ -348,6 +355,7 @@ impl Changes {
                 RouteNetlinkMessage::NewAddress(_) | RouteNetlinkMessage::DelAddress(_) => {
                     return Ok(Change::Addresses);
                 }
+                RouteNetlinkMessage::NewLink(_) | RouteNetlinkMessage::DelLink(_) => return Ok(Change::Links),
                 _ => {}
             }
         }

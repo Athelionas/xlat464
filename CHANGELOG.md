@@ -6,6 +6,20 @@ Changes that are not released yet are collected under "Unreleased".
 
 ## Unreleased
 
+### Changed
+
+- A NAT64 no longer exits when a LAN interface is removed or re-created.
+  It translates on the interfaces that exist and takes the others up when
+  they appear; clients keep their pool addresses. A configured interface
+  that does not exist is now a warning at start, not an error.
+
+### Added
+
+- `systemctl reload` (SIGHUP) starts the daemon again in place, with the
+  current configuration and, after an upgrade, the new version. The clients
+  of a NAT64 keep their pool addresses and connections. The units gained
+  `ExecReload`.
+
 ## 0.1.0
 
 The first release.

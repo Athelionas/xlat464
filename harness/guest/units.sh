@@ -53,6 +53,17 @@ if eventually sh -c "ip -n router route show $POOL | grep -q ."; then
     check c $PROBE tcp-transfer $SERVER6 --size $((8 << 20))
     check sh -c "xlat464 status | grep -q 'translated_6to4 *[1-9]'"
     check sh -c "xlat464 status | grep -q 'punted_to_slow_path *[1-9]'"
+    # A reload executes the program again inside the sandbox, and hands it
+    # the bindings.
+    bindings() { xlat464 status | awk '$1 ~ /^10\./ {print $1, $2}' | sort; }
+    before=$(bindings)
+    process=$(systemctl show -P MainPID xlat464-nat64)
+    check test -n "$before"
+    check systemctl reload xlat464-nat64
+    check eventually sh -c "journalctl -u xlat464-nat64 -o cat | grep -q 'kept 1 of 1 binding'"
+    check eventually c ping -6 -c 1 -W 1 $SERVER6
+    check test "$(bindings)" = "$before"
+    check test "$(systemctl show -P MainPID xlat464-nat64)" = "$process"
 else
     echo "  FAIL  the unit installs the pool route"
     failures=$((failures + 1))

@@ -36,7 +36,7 @@ programs IPv4 through the network's NAT64.
 
 ## Status
 
-The programs load and pass the verifier on Linux 7.3. All 40 end-to-end tests
+The programs load and pass the verifier on Linux 7.3. All 43 end-to-end tests
 pass in the test harness (see [Testing](#testing)), and the host-side unit
 tests pass. The translator has not yet run on production hardware.
 
@@ -105,8 +105,9 @@ the host; the installation message names the two commands for each role.
 * The binary contains no path of the build host. The package's `.BUILDINFO`
   records the build directory and the packager as makepkg always does; set
   `BUILDDIR` and `PACKAGER` in `makepkg.conf` if that matters.
-* An upgrade does not restart a running translator, because that interrupts
-  translation; pacman reports which service still runs the previous version.
+* An upgrade does not touch a running translator; pacman reports which
+  service still runs the previous version. `systemctl reload` then starts
+  the new version in place, and clients keep their connections.
 * After a manual installation, remove `/usr/local/bin/xlat464` and the units
   in `/etc/systemd/system`: both take precedence over the package's files.
   `/etc/xlat464` is kept as it is.
@@ -116,7 +117,8 @@ the host; the installation message names the two commands for each role.
 * `harness/run.sh units` boots systemd in the test VM and runs both
   installed units with their sandbox, in the namespaces of the test
   topology: traffic through the NAT64 and the CLAT, the slow path,
-  discovery from router advertisements, `status`, and a clean stop.
+  discovery from router advertisements, `status`, a reload that keeps the
+  bindings, and a clean stop.
 * The package is not signed. Install it only from a build you made or whose
   origin you can verify (for example a signed local repository).
 
@@ -182,10 +184,17 @@ every client where it really is:
   Pools chosen from one larger block, as above, can share a rule that matches
   the block.
 
-The programs are attached to devices, not names. If an interface is removed
-or re-created (as tunnel and PPP interfaces can be), the daemon notices within
-30 seconds and exits with an error, and the systemd unit restarts it once the
-interface exists again.
+The programs are attached to devices, not names, and tunnel and PPP
+interfaces come and go. The daemon follows them:
+
+* While a configured interface does not exist, or IPv4 forwarding is off on
+  it, the daemon translates on the others and says so in the log. An
+  interface name that is mistyped therefore gives a warning, not an error.
+* When an interface is removed, replaced or created, the daemon starts the
+  data path again for the interfaces that exist then. Translation pauses for
+  a fraction of a second on all of them.
+* Clients keep their pool addresses through this, also those of an interface
+  that was away, so connections continue once the interface is back.
 
 ### Several instances
 
@@ -501,6 +510,17 @@ Counters distinguish **rejected** packets from **dropped** ones:
 `dropped_slow_path_busy` those lost because its queue was full. The daemon
 logs a summary of the slow path's results when it stops.
 
+`systemctl reload xlat464-nat64` (SIGHUP) starts the daemon again in place:
+it reads the configuration as it is then, and executes its program file,
+which after an upgrade is the new version. The clients of a NAT64 keep
+their pool addresses, and with them their connections; translation pauses
+for a fraction of a second. A binding is not kept if its pool address is
+no longer in a pool, or its client no longer in `allowed_sources`. If the
+configuration is not valid, the daemon says so and translates on as before.
+The bindings pass from the old process to the new one in memory only.
+`systemctl restart`, like a stop, discards them: clients then get new pool
+addresses, and connections through the translator break.
+
 If the daemon stops or crashes, the kernel detaches the TCX links. The daemon
 removes its routes and map pins when it stops; a crash leaves the routes and
 pins in place, and the next start replaces or removes them.
@@ -565,6 +585,8 @@ are written to `harness/out/`.
 | icmp_echo_fragmented | pass |
 | icmp_error_extension_to_ipv4 | pass |
 | icmp_error_extension_to_ipv6 | pass |
+| lan_appears_later | pass |
+| lan_replaced | pass |
 | mixed_lans | pass |
 | network_manager | pass |
 | on_link_sources | pass |
@@ -573,6 +595,7 @@ are written to `harness/out/`.
 | port_unreachable_to_ipv4 | pass |
 | rejected_destination | pass |
 | rejected_source | pass |
+| reload | pass |
 | status_and_shutdown | pass |
 | tcp_gso_iperf | pass |
 | tcp_transfer | pass |

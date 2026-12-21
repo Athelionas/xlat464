@@ -154,6 +154,40 @@ impl Config {
         })
     }
 
+    /// The part of a NAT64's configuration that concerns the interfaces
+    /// `is_present` holds for, in the order of [`Config::interfaces`]:
+    /// what the translator runs with while some of its LAN interfaces do
+    /// not exist. `None` if nothing is left to translate.
+    pub fn restricted_to(&self, is_present: &[bool]) -> Option<Self> {
+        let mut config = self.clone();
+        let mut position = 0;
+        let positions: Vec<Option<usize>> = (0..self.interfaces.len())
+            .map(|index| {
+                is_present.get(index).copied().unwrap_or(false).then(|| {
+                    position += 1;
+                    position - 1
+                })
+            })
+            .collect();
+        config.interfaces = self
+            .interfaces
+            .iter()
+            .zip(&positions)
+            .filter(|(_, at)| at.is_some())
+            .map(|(name, _)| name.clone())
+            .collect();
+        config.translations = self
+            .translations
+            .iter()
+            .filter_map(|translation| {
+                Some(Translation { interface: positions[translation.interface]?, ..*translation })
+            })
+            .collect();
+        let pools: Vec<Ipv4Net> = config.translations.iter().map(|translation| translation.pool).collect();
+        config.static_bindings.retain(|binding| pools.iter().any(|pool| pool.offset_of(binding.ipv4).is_some()));
+        (!config.translations.is_empty()).then_some(config)
+    }
+
     /// Number of pool addresses clients can be given.
     pub fn assignable_addresses(&self) -> u32 {
         self.translations.iter().map(|translation| translation.pool.assignable().count() as u32).sum()
@@ -763,6 +797,43 @@ mod tests {
         assert!(one_per_domain.parse::<Config>().is_ok());
         assert!(with("ipv4 = \"10.64.0.10\"", "ipv4 = \"10.64.0.0\"").is_err(), "first address of the pool");
         assert!(with("ipv4 = \"10.64.0.10\"", "ipv4 = \"10.64.0.255\"").is_err(), "last address of the pool");
+    }
+
+    #[test]
+    fn restricts_itself_to_the_interfaces_that_exist() {
+        let config: Config = format!(
+            "{VALID}
+            [[translation]]
+            interface = \"wg0\"
+            prefix = \"64:ff9b::/96\"
+            pool = \"10.66.0.0/24\"
+
+            [[static_binding]]
+            ipv6 = \"2001:db8:1::20\"
+            ipv4 = \"10.66.0.20\"
+            "
+        )
+        .parse()
+        .unwrap();
+        assert_eq!(config.interfaces, ["lan0", "wg0"]);
+        assert_eq!(config.restricted_to(&[true, true]).unwrap(), config);
+
+        // Without the first interface the second takes its place.
+        let tunnel = config.restricted_to(&[false, true]).unwrap();
+        assert_eq!(tunnel.interfaces, ["wg0"]);
+        assert_eq!(tunnel.translations.len(), 1);
+        assert_eq!(tunnel.translations[0].interface, 0);
+        assert_eq!(tunnel.translations[0].pool, "10.66.0.0/24".parse().unwrap());
+        assert_eq!(tunnel.static_bindings.len(), 1);
+        // Slots are numbered within what is left.
+        assert_eq!(tunnel.slot_of("10.66.0.20".parse().unwrap()), Some(PoolSlot { domain: 0, slot: 20 }));
+        assert_eq!(tunnel.slot_of("10.64.0.10".parse().unwrap()), None);
+
+        let ethernet = config.restricted_to(&[true, false]).unwrap();
+        assert_eq!(ethernet.interfaces, ["lan0"]);
+        assert_eq!(ethernet.static_bindings[0].ipv4, "10.64.0.10".parse::<Ipv4Addr>().unwrap());
+        assert_eq!(config.restricted_to(&[false, false]), None);
+        assert_eq!(config.restricted_to(&[]), None);
     }
 
     #[test]

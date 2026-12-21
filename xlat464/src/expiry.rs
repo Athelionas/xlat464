@@ -11,10 +11,10 @@ use aya::maps::MapError;
 use log::{debug, warn};
 use xlat464_common::maps::Binding;
 
-use crate::{clock, datapath::BindingTable};
-
-/// `BPF_NOEXIST`: insert only if the key is absent.
-const BPF_NOEXIST: u64 = 1;
+use crate::{
+    clock,
+    datapath::{BPF_NOEXIST, BindingTable},
+};
 
 /// Fails only if the map is unusable; per-slot errors are logged.
 pub fn sweep(table: &mut BindingTable, timeout: Duration) -> Result<usize> {

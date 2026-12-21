@@ -4,13 +4,15 @@
 //! NAT64 it loads and attaches the translator, installs its routes and
 //! expires idle bindings. As a CLAT it does so whenever the network offers
 //! a NAT64, and waits otherwise. On SIGINT or SIGTERM it removes
-//! everything it installed.
+//! everything it installed. On SIGHUP it starts again in place, with the
+//! configuration as it is then and the bindings it has ([`handover`]).
 
 mod clock;
 mod config;
 mod datapath;
 mod discovery;
 mod expiry;
+mod handover;
 mod network;
 mod slow_path;
 mod status;
@@ -29,9 +31,9 @@ use tokio::signal::unix::{Signal, SignalKind, signal};
 
 use crate::{
     config::{Clat, Config, Ipv6Net},
-    datapath::{AllowedSources, BindingTable, Datapath, Started},
+    datapath::{AllowedSources, BindingTable, Datapath, Kept, Started},
     discovery::Discovery,
-    network::{Change, Changes, ClatAddresses, ClatIdentifiers, Lan, LinkEvent, Routing, Uplink},
+    network::{Change, Changes, ClatAddresses, ClatIdentifiers, Interface, Lan, LinkEvent, Routing, Uplink},
     slow_path::{Frames, SlowPath, Tap},
 };
 
@@ -56,7 +58,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Run the translator until SIGINT or SIGTERM.
+    /// Run the translator until SIGINT or SIGTERM; SIGHUP reloads it.
     Run {
         /// Default: /etc/xlat464/nat64.toml, or /etc/xlat464/clat.toml if only that exists.
         #[arg(short, long)]
@@ -95,13 +97,17 @@ fn main() -> Result<()> {
     let load = |named| Config::load(&config_path(named, Path::new(CONFIG_DIR)));
     match cli.command {
         Command::Run { config } => {
-            let config = load(config)?;
+            let path = config_path(config, Path::new(CONFIG_DIR));
+            let config = Config::load(&path)?;
             sysctl::check(&config)?;
             let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-            let result = runtime.block_on(run(&config));
+            let result = runtime.block_on(run(&config, &path));
             // A resolver lookup of the discovery may still be blocked.
             runtime.shutdown_timeout(Duration::from_secs(1));
-            result
+            match result? {
+                Some(kept) => handover::restart(&kept),
+                None => Ok(()),
+            }
         }
         Command::Check { config } => {
             let config = load(config)?;
@@ -113,21 +119,47 @@ fn main() -> Result<()> {
     }
 }
 
-/// The signals that stop the translator.
+/// The signals that stop the translator: for good, or to start it again
+/// in place (SIGHUP).
 struct StopSignals {
     interrupt: Signal,
     terminate: Signal,
+    hangup: Signal,
+    /// The configuration file, read again before a reload is accepted.
+    config: PathBuf,
+    /// Whether the signal received asks for a reload.
+    reload: bool,
 }
 
 impl StopSignals {
-    fn listen() -> Result<Self> {
-        Ok(Self { interrupt: signal(SignalKind::interrupt())?, terminate: signal(SignalKind::terminate())? })
+    fn listen(config: &Path) -> Result<Self> {
+        Ok(Self {
+            interrupt: signal(SignalKind::interrupt())?,
+            terminate: signal(SignalKind::terminate())?,
+            hangup: signal(SignalKind::hangup())?,
+            config: config.to_owned(),
+            reload: false,
+        })
     }
 
+    /// Waits for a signal to stop. A reload is one only if the
+    /// configuration is valid as it is now: nothing is torn down for a
+    /// file the new start would refuse.
     async fn received(&mut self) {
-        tokio::select! {
-            _ = self.interrupt.recv() => {}
-            _ = self.terminate.recv() => {}
+        loop {
+            tokio::select! {
+                _ = self.interrupt.recv() => return,
+                _ = self.terminate.recv() => return,
+                _ = self.hangup.recv() => {}
+            }
+            match Config::load(&self.config).and_then(|config| sysctl::check(&config)) {
+                Ok(()) => {
+                    info!("reloading: starting again with the current configuration");
+                    self.reload = true;
+                    return;
+                }
+                Err(error) => warn!("not reloading, and translating on as before: {error:#}"),
+            }
         }
     }
 }
@@ -150,6 +182,8 @@ enum Ended {
     NoRoute,
     /// As a CLAT: the uplink was removed or replaced.
     UplinkGone,
+    /// As a NAT64: a LAN interface was removed, replaced or created.
+    InterfacesChanged,
 }
 
 /// How long a CLAT waits for its uplink to exist, or to get a global
@@ -157,14 +191,93 @@ enum Ended {
 const INTERFACE_WAIT: Duration = Duration::from_secs(2);
 const ADDRESS_WAIT: Duration = Duration::from_secs(3);
 
-async fn run(config: &Config) -> Result<()> {
+/// Runs the translator until it is stopped. Returns the bindings to hand
+/// over if it is to start again in place.
+async fn run(config: &Config, path: &Path) -> Result<Option<Vec<Kept>>> {
     // Before anything is installed: from here on a signal stops the
     // translator in an orderly way instead of killing it.
-    let mut stop = StopSignals::listen().context("installing signal handlers")?;
+    let mut stop = StopSignals::listen(path).context("installing signal handlers")?;
+    let mut kept = handover::receive();
     match &config.clat {
-        Some(clat) => run_clat(config, clat, &mut stop).await,
-        None => translate(config, &mut stop, None).await.map(|_| ()),
+        Some(clat) => run_clat(config, clat, &mut stop).await?,
+        None => run_nat64(config, &mut stop, &mut kept).await?,
     }
+    Ok(stop.reload.then_some(kept))
+}
+
+/// The LAN interfaces of `config` that exist, with the configuration for
+/// them, and why each of the others cannot be used.
+async fn present_interfaces(config: &Config, handle: &Handle) -> (Option<Config>, Vec<String>) {
+    let mut is_present = Vec::with_capacity(config.interfaces.len());
+    let mut missing = Vec::new();
+    for name in &config.interfaces {
+        let usable = match Interface::get(handle, name).await {
+            // One that appeared after the start has not been checked yet.
+            Ok(_) => sysctl::check_interface(name),
+            Err(error) => Err(error),
+        };
+        match usable {
+            Ok(()) => is_present.push(true),
+            Err(error) => {
+                is_present.push(false);
+                missing.push(format!("{name} ({error:#})"));
+            }
+        }
+    }
+    (config.restricted_to(&is_present), missing)
+}
+
+/// Runs a NAT64: translates on the LAN interfaces that exist, and starts
+/// the data path again, with its bindings, when one of them is removed,
+/// replaced or created. Tunnel and PPP interfaces come and go; none of
+/// that is an error.
+async fn run_nat64(config: &Config, stop: &mut StopSignals, kept: &mut Vec<Kept>) -> Result<()> {
+    let (connection, handle, _) = rtnetlink::new_connection().context("opening a netlink socket")?;
+    tokio::spawn(connection);
+    let mut reported = Vec::new();
+    loop {
+        let (active, missing) = present_interfaces(config, &handle).await;
+        if missing != reported {
+            match (&active, missing.is_empty()) {
+                (_, true) => info!("every LAN interface exists"),
+                (Some(_), false) => warn!("not translating on {}; translating on the others", missing.join(", ")),
+                (None, false) => warn!("waiting for a LAN interface: {}", missing.join(", ")),
+            }
+            reported.clone_from(&missing);
+        }
+        let Some(active) = active else {
+            tokio::select! {
+                () = tokio::time::sleep(INTERFACE_WAIT) => continue,
+                () = stop.received() => return Ok(()),
+            }
+        };
+        let absent: Vec<&str> =
+            config.interfaces.iter().filter(|name| !active.interfaces.contains(name)).map(String::as_str).collect();
+        // Bindings in the pools of absent interfaces wait for them.
+        let parked: Vec<Kept> = kept.iter().filter(|binding| active.slot_of(binding.pool).is_none()).copied().collect();
+        let ended = translate(&active, stop, None, Carried { kept, absent: &absent }).await;
+        kept.extend(parked);
+        match ended? {
+            Ended::InterfacesChanged => {
+                info!("the LAN interfaces changed: starting again with them");
+                // Whoever changes them is likely not finished.
+                tokio::select! {
+                    () = tokio::time::sleep(RESTORE_DELAY) => {}
+                    () = stop.received() => return Ok(()),
+                }
+            }
+            _ => return Ok(()),
+        }
+    }
+}
+
+/// What a run of the data path takes from the previous one and leaves to
+/// the next.
+struct Carried<'a> {
+    /// The dynamic bindings: restored at the start, replaced at the end.
+    kept: &'a mut Vec<Kept>,
+    /// Configured LAN interfaces that did not exist at the start.
+    absent: &'a [&'a str],
 }
 
 /// Says what a CLAT is doing or waiting for, once per change: in the log,
@@ -274,8 +387,10 @@ async fn run_clat(config: &Config, clat: &Clat, stop: &mut StopSignals) -> Resul
                 identifiers: &mut identifiers,
                 progress: &mut progress,
             };
-            match translate(&config.with_nat64_prefix(prefix), stop, Some(session)).await? {
+            let carried = Carried { kept: &mut Vec::new(), absent: &[] };
+            match translate(&config.with_nat64_prefix(prefix), stop, Some(session), carried).await? {
                 Ended::Stopped => return Ok(()),
+                Ended::InterfacesChanged => bail!("a CLAT has no LAN interfaces"),
                 Ended::UplinkGone => continue 'uplink,
                 Ended::PrefixChanged => {
                     progress.report("the NAT64 prefix is no longer announced; waiting for one".to_owned());
@@ -306,7 +421,12 @@ async fn run_clat(config: &Config, clat: &Clat, stop: &mut StopSignals) -> Resul
 
 /// Translates until stopped or, as a CLAT, until its `session` ends: the
 /// reasons are those of [`Ended`]. Everything installed is removed again.
-async fn translate(config: &Config, stop: &mut StopSignals, session: Option<Session<'_>>) -> Result<Ended> {
+async fn translate(
+    config: &Config,
+    stop: &mut StopSignals,
+    session: Option<Session<'_>>,
+    carried: Carried<'_>,
+) -> Result<Ended> {
     let (connection, handle, _) = rtnetlink::new_connection().context("opening a netlink socket")?;
     tokio::spawn(connection);
     network::check_gro_limits(&handle, &config.interfaces).await?;
@@ -335,7 +455,7 @@ async fn translate(config: &Config, stop: &mut StopSignals, session: Option<Sess
             return Ok(Ended::NoRoute);
         }
         let Started { datapath, mut table, mut allowed, punted } =
-            Datapath::start(config, &lan, tap_interface.index, clat.as_ref().map(ClatAddresses::ipv6))?;
+            Datapath::start(config, &lan, tap_interface.index, clat.as_ref().map(ClatAddresses::ipv6), carried.kept)?;
         let mut slow_path = SlowPath::new(punted, tap, Frames::new(&lan, tap_mac))?;
         // Before the routes exist and the addresses are read, so that no
         // change goes unnoticed.
@@ -359,6 +479,7 @@ async fn translate(config: &Config, stop: &mut StopSignals, session: Option<Sess
             slow_path: &mut slow_path,
             clat: clat.as_ref(),
             nat64: config.clat.as_ref().and_then(|clat| clat.prefix),
+            absent: carried.absent,
         };
         let result = tokio::select! {
             result = maintain(config, &handle, &lan, &mut changes, &mut state) => result,
@@ -370,8 +491,10 @@ async fn translate(config: &Config, stop: &mut StopSignals, session: Option<Sess
         // programs are gone.
         routing.remove().await;
         drop(slow_path);
-        drop(table);
+        // Detached first: no binding is created after the last look.
         drop(datapath);
+        *carried.kept = table.snapshot(config);
+        drop(table);
         result
     }
     .await;
@@ -449,6 +572,8 @@ struct State<'a> {
     /// As a CLAT only.
     clat: Option<&'a ClatAddresses>,
     nat64: Option<Ipv6Net>,
+    /// As a NAT64: configured LAN interfaces that do not exist.
+    absent: &'a [&'a str],
 }
 
 /// Makes the on-link prefixes of each LAN interface allowed sources on it,
@@ -481,10 +606,9 @@ async fn follow_on_link(config: &Config, handle: &Handle, lan: &Lan, allowed: &m
 /// Runs the slow path, follows what other programs change (routes of ours
 /// they remove, addresses of the LAN interfaces), and does the periodic
 /// maintenance (expiring idle bindings, following LAN MTU changes) until
-/// something fails. An interface that was
-/// removed or replaced is such a failure: the programs were attached to the
-/// old device, so the translator has to be started again (the systemd unit
-/// does that).
+/// something fails or translation has to end. The programs are attached
+/// to devices: when a LAN interface is removed or replaced, or one that was
+/// missing appears, the data path has to be started again.
 async fn maintain(
     config: &Config,
     handle: &Handle,
@@ -503,9 +627,11 @@ async fn maintain(
                 let lan = match Lan::get(handle, &config.interfaces).await {
                     Ok(lan) if lan.is_same_as(loaded) => lan,
                     _ if state.clat.is_some() => return Ok(Ended::UplinkGone),
-                    Ok(_) => bail!("a LAN interface was replaced since the translator started"),
-                    Err(error) => return Err(error),
+                    _ => return Ok(Ended::InterfacesChanged),
                 };
+                if has_appeared(handle, state.absent).await {
+                    return Ok(Ended::InterfacesChanged);
+                }
                 if let Err(error) = state.routing.update_mtu(config, &lan).await {
                     return route_lost(state, error);
                 }
@@ -538,6 +664,15 @@ async fn maintain(
                     }
                     Change::Removed(removed) => (state.routing.owns(&removed), false),
                     Change::Addresses => (false, config.allow_on_link || state.clat.is_some()),
+                    // A CLAT follows its uplink itself (`surroundings_changed`).
+                    Change::Links if state.clat.is_some() => continue,
+                    Change::Links => {
+                        let is_same = matches!(Lan::get(handle, &config.interfaces).await, Ok(lan) if lan.is_same_as(loaded));
+                        if !is_same || has_appeared(handle, state.absent).await {
+                            return Ok(Ended::InterfacesChanged);
+                        }
+                        continue;
+                    }
                 };
                 // Anything else needs nothing.
                 if !ours_removed && !addresses_changed {
@@ -570,6 +705,16 @@ async fn maintain(
             result = state.slow_path.process() => result?,
         }
     }
+}
+
+/// Whether one of the LAN interfaces that did not exist does now.
+async fn has_appeared(handle: &Handle, absent: &[&str]) -> bool {
+    for name in absent {
+        if Interface::get(handle, name).await.is_ok() && sysctl::check_interface(name).is_ok() {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]

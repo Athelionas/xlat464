@@ -144,6 +144,19 @@ harness/run.sh units            # run that package's units under systemd, sandbo
   Domain 0 holds the NAT64 prefix and the uplink; there are no pools. New
   address logic goes through `addresses`, not `mapping` directly. Never log
   the CLAT address.
+- A NAT64 never exits because an interface comes or goes.
+  `main::run_nat64` loops: translate with the configuration restricted to
+  the LAN interfaces that exist (`Config::restricted_to`), and start the
+  data path again when `maintain` reports `Ended::InterfacesChanged`. The
+  dynamic bindings are carried over every such restart (`datapath::Kept`:
+  snapshot after the programs are detached, restored by pool address, so
+  slot numbering may differ), and those of absent interfaces are parked.
+- A reload (SIGHUP, `handover.rs`) is an orderly stop followed by executing
+  the program file again, with the bindings in an inherited memory file.
+  Bindings never go to a file system, and nothing stays pinned in between.
+  The configuration is validated before anything is torn down. Whatever a
+  new binary reads from the handover is untrusted: validate it, and change
+  `VERSION` with the record layout.
 - A CLAT never exits because of the network. `main::run_clat` loops: wait
   for the uplink to exist (`network::Uplink`), to be up, and for a NAT64
   prefix (configured, or discovered by `xlat464/src/discovery.rs`: PREF64 from

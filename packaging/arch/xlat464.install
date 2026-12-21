@@ -24,12 +24,13 @@ MESSAGE
 }
 
 post_upgrade() {
-    # A running translator keeps the old programs until it is restarted;
-    # restarting interrupts translation, so it is left to the administrator.
+    # A running translator keeps the old programs until it starts again. A
+    # reload does that in place and keeps the clients' bindings; it still
+    # pauses translation for a moment, so it is left to the administrator.
     local unit
     for unit in xlat464-nat64.service xlat464-clat.service; do
         if systemctl --quiet is-active "$unit" 2>/dev/null; then
-            echo "$unit is running the previous version: systemctl restart $unit"
+            echo "$unit is running the previous version: systemctl reload $unit"
         fi
     done
     _manual_installation

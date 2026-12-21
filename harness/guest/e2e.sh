@@ -269,6 +269,106 @@ wireguard_client2_up() {
     c2 ip -6 route add default dev wg0
 }
 
+# Repeats a command until it succeeds, for $1 seconds.
+eventually() {
+    local seconds=$1 _
+    shift
+    for _ in $(seq $((seconds * 10))); do
+        "$@" >/dev/null 2>&1 && return 0
+        sleep 0.1
+    done
+    return 1
+}
+
+# Pool address and client of every binding.
+bindings() { r "$XLAT464" status --config $CONFIG | awk '$1 ~ /^10\./ {print $1, $2}' | sort; }
+
+router_wg0_up() {
+    r ip link add wg0 type wireguard
+    r wg set wg0 listen-port 51820 private-key /tmp/wg-router.key \
+        peer "$(cat /tmp/wg-client2.pub)" allowed-ips ${WG_NET}/64
+    r ip addr add ${WG_NET}1/64 dev wg0
+    r ip link set wg0 up
+}
+
+# A LAN interface is removed and created again, as tunnel and PPP
+# interfaces are: translation goes on for the other LAN, resumes on the new
+# device, and every client keeps its pool address.
+setup_lan_replaced() {
+    wireguard_client2_up
+    ALLOWED_SOURCES="\"$ALLOWED\", \"${WG_NET}/64\""
+    EXTRA_CONFIG="
+[[translation]]
+interface = \"wg0\"
+prefix = \"$PREFIX/$PREFIX_LEN\"
+pool = \"$CLIENT2_POOL\"
+allow_non_global = true"
+}
+
+test_lan_replaced() {
+    c ping -6 -c 2 -i 0.2 -W 2 $SERVER6 >/dev/null || { echo "Ethernet client"; return 1; }
+    c2 ping -6 -c 2 -i 0.2 -W 2 $SERVER6 >/dev/null || { echo "WireGuard client"; return 1; }
+    local before
+    before=$(bindings)
+    [[ $(wc -l <<<"$before") -eq 2 ]] || { echo "bindings: $before"; return 1; }
+
+    r ip link del wg0
+    eventually 10 c ping -6 -c 1 -W 1 $SERVER6 || { echo "Ethernet client, without the other LAN"; return 1; }
+    kill -0 $TRANSLATOR_PID 2>/dev/null || { echo "the daemon stopped"; return 1; }
+    r ip route show $CLIENT2_POOL | grep -q . && { echo "pool route of the removed interface"; return 1; }
+    [[ $(bindings) == "$(grep ' 2001:db8:1::10$' <<<"$before")" ]] || { echo "Ethernet client's binding: $(bindings)"; return 1; }
+
+    router_wg0_up
+    eventually 15 c2 ping -6 -c 1 -W 1 $SERVER6 || { echo "WireGuard client, on the new interface"; return 1; }
+    c ping -6 -c 2 -i 0.2 -W 2 $SERVER6 >/dev/null || { echo "Ethernet client, afterwards"; return 1; }
+    [[ $(bindings) == "$before" ]] || { echo "bindings changed: $(bindings), before: $before"; return 1; }
+}
+
+# The interface of a translation does not exist when the daemon starts:
+# it translates on the other and takes the interface up when it appears.
+setup_lan_appears_later() {
+    setup_lan_replaced
+    r ip link del wg0
+}
+
+test_lan_appears_later() {
+    c ping -6 -c 2 -i 0.2 -W 2 $SERVER6 >/dev/null || { echo "Ethernet client"; return 1; }
+    router_wg0_up
+    eventually 15 c2 ping -6 -c 1 -W 1 $SERVER6 || { echo "WireGuard client"; return 1; }
+    c ping -6 -c 2 -i 0.2 -W 2 $SERVER6 >/dev/null || { echo "Ethernet client, afterwards"; return 1; }
+}
+
+# SIGHUP: the daemon starts again in place with the configuration as it is
+# then, and the clients keep their pool addresses. A configuration it could
+# not start with changes nothing.
+test_reload() {
+    c ping -6 -c 2 -i 0.2 -W 2 $SERVER6 >/dev/null || return 1
+    local before
+    before=$(bindings)
+    [[ -n $before ]] || { echo "no binding"; return 1; }
+    cp $CONFIG /tmp/before-reload.toml
+    cat >>$CONFIG <<TOML
+[[translation]]
+prefix = "2001:db8:65::/96"
+pool = "10.65.0.0/24"
+allow_non_global = true
+TOML
+    kill -HUP $TRANSLATOR_PID
+    eventually 10 sh -c "ip -n router route show 10.65.0.0/24 | grep -q ." || { echo "the new translation is not there"; return 1; }
+    kill -0 $TRANSLATOR_PID 2>/dev/null || { echo "another process"; return 1; }
+    eventually 5 c ping -6 -c 1 -W 1 $SERVER6 || { echo "echo after the reload"; return 1; }
+    [[ $(bindings) == "$before" ]] || { echo "bindings changed: $(bindings), before: $before"; return 1; }
+
+    echo 'pool = "not a pool"' >>$CONFIG
+    kill -HUP $TRANSLATOR_PID
+    sleep 1
+    kill -0 $TRANSLATOR_PID 2>/dev/null || { echo "stopped at an invalid configuration"; return 1; }
+    c ping -6 -c 2 -i 0.2 -W 2 $SERVER6 >/dev/null || { echo "echo after the refused reload"; return 1; }
+    # `status` reads the file too.
+    cp /tmp/before-reload.toml $CONFIG
+    [[ $(bindings) == "$before" ]] || { echo "bindings changed by a refused reload"; return 1; }
+}
+
 # Two LANs at once, each with its own pool for the same prefix: Ethernet and
 # WireGuard, which has a smaller MTU. The slow path's TAP device has another
 # name. The firewall is strict about interfaces in both directions.

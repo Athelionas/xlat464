@@ -4,7 +4,7 @@ use std::{
     collections::HashSet,
     fs::{self, DirBuilder},
     io,
-    net::Ipv6Addr,
+    net::{Ipv4Addr, Ipv6Addr},
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
 };
@@ -51,6 +51,19 @@ pub struct BindingTable {
     /// One queue per configured domain.
     pub free_slots: Vec<Queue<MapData, u32>>,
 }
+
+/// A dynamic binding carried over a restart of the data path: the client
+/// keeps its pool address, and with it its connections.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Kept {
+    pub client: Ipv6Addr,
+    pub pool: Ipv4Addr,
+    /// On the data path's clock, which a restart does not reset.
+    pub last_seen_ns: u64,
+}
+
+/// `BPF_NOEXIST`: insert only if the key is absent.
+pub const BPF_NOEXIST: u64 = 1;
 
 /// The client prefixes that may be given a binding, per LAN interface: the
 /// configured ones on every interface, and each interface's on-link
@@ -125,12 +138,19 @@ pub struct Started {
 impl Datapath {
     /// Loads the programs, initialises their maps and attaches them to the
     /// LAN interfaces and the slow path's TAP device. `clat_address` is the
-    /// CLAT's IPv6 address, when the configuration asks for a CLAT.
-    pub fn start(config: &Config, lan: &Lan, tap_index: u32, clat_address: Option<Ipv6Addr>) -> Result<Started> {
+    /// CLAT's IPv6 address, when the configuration asks for a CLAT. `kept`
+    /// are the bindings of the previous run of the data path.
+    pub fn start(
+        config: &Config,
+        lan: &Lan,
+        tap_index: u32,
+        clat_address: Option<Ipv6Addr>,
+        kept: &[Kept],
+    ) -> Result<Started> {
         let mut ebpf = load(config, lan, clat_address)?;
         // Pinned first: the binding maps are taken out of `ebpf` below.
         let pins = Pins::create(&ebpf, config.pin_dir.clone())?;
-        let table = BindingTable::initialise(&mut ebpf, config)?;
+        let table = BindingTable::initialise(&mut ebpf, config, kept)?;
         let punted = take_map(&mut ebpf, map::PUNT)?;
         let allowed = AllowedSources::initialise(&mut ebpf, config, lan)?;
         // The injector first: the others may hand it packets at once.
@@ -211,8 +231,9 @@ fn load(config: &Config, lan: &Lan, clat_address: Option<Ipv6Addr>) -> Result<Eb
 }
 
 impl BindingTable {
-    /// Installs the static bindings and queues every other slot as free.
-    fn initialise(ebpf: &mut Ebpf, config: &Config) -> Result<Self> {
+    /// Installs the static bindings and those of `kept` that still fit the
+    /// configuration, and queues every other slot as free.
+    fn initialise(ebpf: &mut Ebpf, config: &Config, kept: &[Kept]) -> Result<Self> {
         let mut table = Self {
             forward: take_map(ebpf, map::FORWARD)?,
             bindings: take_map(ebpf, map::BINDINGS)?,
@@ -222,23 +243,59 @@ impl BindingTable {
                 .collect::<Result<_>>()?,
         };
         let now = clock::monotonic_coarse_ns();
-        let mut is_static = vec![false; config.total_slots() as usize];
+        let mut is_taken = vec![false; config.total_slots() as usize];
         for binding in &config.static_bindings {
             let PoolSlot { domain, slot } = config.slot_of(binding.ipv4).context("static binding outside the pools")?;
             let ipv6 = binding.ipv6.octets();
             table.bindings.set(slot, &Binding::new(ipv6, domain, now, BINDING_STATIC), 0)?;
             table.forward.insert(&ClientKey { ipv6, domain }, &slot, 0)?;
-            is_static[slot as usize] = true;
+            is_taken[slot as usize] = true;
+        }
+        let mut restored = 0;
+        for binding in kept {
+            let Some(PoolSlot { domain, slot }) = restorable(config, binding) else { continue };
+            if is_taken[slot as usize] {
+                continue;
+            }
+            let ipv6 = binding.client.octets();
+            // A stamp from the future would never expire.
+            table.bindings.set(slot, &Binding::new(ipv6, domain, binding.last_seen_ns.min(now), 0), 0)?;
+            // The client may have a static binding in this domain now.
+            if table.forward.insert(&ClientKey { ipv6, domain }, &slot, BPF_NOEXIST).is_err() {
+                table.bindings.set(slot, &Binding::EMPTY, 0)?;
+                continue;
+            }
+            is_taken[slot as usize] = true;
+            restored += 1;
+        }
+        if !kept.is_empty() {
+            info!("kept {restored} of {} binding(s)", kept.len());
         }
         for ((free_slots, translation), slot_base) in
             table.free_slots.iter_mut().zip(&config.translations).zip(config.slot_bases())
         {
             let slots = translation.pool.assignable().map(|offset| slot_base + offset);
-            for slot in slots.filter(|&slot| !is_static[slot as usize]) {
+            for slot in slots.filter(|&slot| !is_taken[slot as usize]) {
                 free_slots.push(&slot, 0)?;
             }
         }
         Ok(table)
+    }
+
+    /// The dynamic bindings, to be carried over a restart of the data
+    /// path. Read after the programs are detached, so that none is missed.
+    pub fn snapshot(&self, config: &Config) -> Vec<Kept> {
+        (0..self.bindings.len())
+            .filter_map(|slot| {
+                let binding = self.bindings.get(&slot, 0).ok()?;
+                (binding.is_active() && !binding.is_static()).then_some(())?;
+                Some(Kept {
+                    client: Ipv6Addr::from(binding.ipv6),
+                    pool: config.pool_address(slot)?,
+                    last_seen_ns: binding.last_seen_ns,
+                })
+            })
+            .collect()
     }
 
     /// Returns a slot to its domain's free queue.
@@ -249,6 +306,19 @@ impl BindingTable {
             .ok_or(MapError::OutOfBounds { index: domain, max_entries: MAX_DOMAINS as u32 })?;
         queue.push(&slot, 0)
     }
+}
+
+/// Where a binding of an earlier run belongs in this configuration, if it
+/// still does: its pool address is assignable, and its client is one the
+/// configuration translates for. With on-link prefixes that is not known
+/// here; such a binding expires like any other once the client is gone.
+fn restorable(config: &Config, binding: &Kept) -> Option<PoolSlot> {
+    let found = config.slot_of(binding.pool)?;
+    let pool = &config.translations.get(found.domain as usize)?.pool;
+    let is_assignable = pool.assignable().contains(&pool.offset_of(binding.pool)?);
+    let is_allowed =
+        config.allow_on_link || config.allowed_sources.iter().any(|prefix| prefix.contains(binding.client));
+    (is_assignable && is_allowed).then_some(found)
 }
 
 fn take_map<T: TryFrom<Map, Error = aya::maps::MapError>>(ebpf: &mut Ebpf, name: &str) -> Result<T> {
@@ -316,4 +386,41 @@ fn is_bpffs(path: &Path) -> Result<bool> {
     const BPF_FS_MAGIC: i64 = 0xcafe_4a11;
     let stat = rustix::fs::statfs(path).with_context(|| format!("examining {}", path.display()))?;
     Ok(stat.f_type as i64 == BPF_FS_MAGIC)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restores_only_what_fits_the_configuration() {
+        let config: Config = r#"
+            interface = "lan0"
+            allowed_sources = ["2001:db8:1::/64"]
+            [[translation]]
+            prefix = "64:ff9b::/96"
+            pool = "10.64.0.0/24"
+            [[translation]]
+            prefix = "2001:db8:64::/96"
+            pool = "10.65.0.0/24"
+            allow_non_global = true
+        "#
+        .parse()
+        .unwrap();
+        let kept = |client: &str, pool: &str| Kept {
+            client: client.parse().unwrap(),
+            pool: pool.parse().unwrap(),
+            last_seen_ns: 0,
+        };
+        assert_eq!(restorable(&config, &kept("2001:db8:1::10", "10.64.0.7")), Some(PoolSlot { domain: 0, slot: 7 }));
+        assert_eq!(restorable(&config, &kept("2001:db8:1::10", "10.65.0.7")), Some(PoolSlot { domain: 1, slot: 263 }));
+        // A pool that is no longer configured, and addresses never assigned.
+        assert_eq!(restorable(&config, &kept("2001:db8:1::10", "10.66.0.7")), None);
+        assert_eq!(restorable(&config, &kept("2001:db8:1::10", "10.64.0.0")), None);
+        assert_eq!(restorable(&config, &kept("2001:db8:1::10", "10.64.0.255")), None);
+        // A client the configuration no longer translates for.
+        assert_eq!(restorable(&config, &kept("2001:db8:2::10", "10.64.0.7")), None);
+        let on_link = Config { allow_on_link: true, ..config };
+        assert!(restorable(&on_link, &kept("2001:db8:2::10", "10.64.0.7")).is_some());
+    }
 }
