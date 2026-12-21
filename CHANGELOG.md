@@ -6,13 +6,29 @@ Changes that are not released yet are collected under "Unreleased".
 
 ## Unreleased
 
+## 0.2.0
+
+### Upgrade notes
+
+- **Restart, do not reload, a translator of version 0.1.0.** It does not
+  handle SIGHUP, which ends it, and systemd does not start it again after
+  that. Use `systemctl restart` for this upgrade; later ones can use
+  `systemctl reload`. `xlat464 reload` refuses a translator that cannot
+  reload, and the package's upgrade message names the right command.
+- The NAT64 unit gained a runtime directory (`/run/xlat464`, root only)
+  for the daemon's process record, and both units gained `ExecReload`.
+  Installations that copied the units by hand should copy them again;
+  without the directory the translator works, but `xlat464 reload` does
+  not find it.
+- A configured LAN interface that does not exist is now a warning at
+  start, not an error: check the log after changing interface names.
+
 ### Changed
 
-- A NAT64 no longer exits when a LAN interface is removed or re-created.
-  It translates on the interfaces that exist and takes the others up when
-  they appear; clients keep their pool addresses. A configured interface
-  that does not exist is now a warning at start, not an error.
-
+- A NAT64 no longer exits when a LAN interface is removed or re-created,
+  as tunnel and PPP interfaces are. It translates on the interfaces that
+  exist and takes the others up when they appear. Clients keep their pool
+  addresses through this, also those of an interface that was away.
 - The limits of 8 LAN interfaces and 16 `[[translation]]` sections are
   gone. The data path finds an interface, a prefix and a pool through maps
   instead of comparing one after another. Throughput is unchanged within
@@ -20,13 +36,12 @@ Changes that are not released yet are collected under "Unreleased".
 
 ### Added
 
-- `xlat464 reload` and `systemctl reload` (SIGHUP) start the daemon again
+- `xlat464 reload`, `systemctl reload` and SIGHUP start the daemon again
   in place, with the current configuration and, after an upgrade, the new
   version. The clients of a NAT64 keep their pool addresses and
-  connections. The units gained `ExecReload`, and the NAT64 unit a runtime
-  directory (`/run/xlat464`) for the daemon's process record: installations
-  that copied the unit by hand should copy it again. A translator of
-  version 0.1.0 cannot reload and must be restarted once: SIGHUP ends it.
+  connections; translation pauses for a fraction of a second. The
+  bindings pass to the new process in memory only. A configuration that
+  is not valid is refused, and the translator continues as before.
 
 ## 0.1.0
 

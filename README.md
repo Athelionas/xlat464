@@ -78,7 +78,7 @@ pacman -U xlat464-*.pkg.tar.zst
 A release is built from its tag, with the release's own version number:
 
 ```sh
-git clone --branch v0.1.0 https://github.com/Athelionas/xlat464.git
+git clone --branch v0.2.0 https://github.com/Athelionas/xlat464.git
 cd xlat464
 packaging/aur.sh https://github.com/Athelionas/xlat464.git
 cd packaging/aur
