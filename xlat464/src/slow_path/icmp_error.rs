@@ -384,4 +384,196 @@ mod tests {
         assert!(ICMP_HLEN + body.len() <= MAX_ICMPV6_ERROR);
         assert_eq!(&body[body.len() - 12..], extension.as_slice());
     }
+
+    /// An ICMPv4 error about `quoted`, with a valid checksum.
+    fn icmpv4_error(ty: u8, code: u8, quoted: &[u8]) -> Vec<u8> {
+        let mut message = vec![ty, code, 0, 0, 0, 0, 0, 0];
+        message.extend_from_slice(quoted);
+        let checksum = Sum::of(&message).checksum();
+        message[2..4].copy_from_slice(&checksum.to_be_bytes());
+        message
+    }
+
+    /// An echo request from the client to the server, after translation.
+    fn quoted_ipv4_echo() -> Vec<u8> {
+        let mut header = Ipv4Header {
+            version_ihl: 0x45,
+            total_len: 36u16.to_be_bytes(),
+            ttl: 1,
+            protocol: IPPROTO_ICMP,
+            src: POOL_ADDRESS,
+            dst: SERVER,
+            ..Ipv4Header::default()
+        };
+        header.fill_checksum();
+        let mut echo = vec![icmp::ICMPV4_ECHO_REQUEST, 0, 0, 0, 0x12, 0x34, 0, 1, 1, 2, 3, 4, 5, 6, 7, 8];
+        let checksum = Sum::of(&echo).checksum();
+        echo[2..4].copy_from_slice(&checksum.to_be_bytes());
+        [header.to_bytes().as_slice(), &echo].concat()
+    }
+
+    /// The client reports that it cannot take what the server sent: an
+    /// ICMPv6 error about `quoted`, with a valid checksum.
+    fn to_ipv4_datagram() -> Datagram {
+        Datagram {
+            direction: PUNT_TO_IPV4,
+            protocol: IPPROTO_ICMPV6,
+            carried: Carried { class: 0, hop_limit: 64 },
+            original_src: CLIENT,
+            original_dst: nat64(SERVER),
+            src: padded(POOL_ADDRESS),
+            dst: padded(SERVER),
+            quoted_src: padded(SERVER),
+            quoted_dst: padded(POOL_ADDRESS),
+            ifindex: 0,
+        }
+    }
+
+    fn icmpv6_error(ty: u8, code: u8, quoted: &[u8]) -> Vec<u8> {
+        let mut message = vec![ty, code, 0, 0, 0, 0, 0, 0];
+        message.extend_from_slice(quoted);
+        let pseudo = ipv6_pseudo_header(&CLIENT, &nat64(SERVER), IPPROTO_ICMPV6, message.len() as u32);
+        let checksum = Sum::of(&message).add(pseudo).checksum();
+        message[2..4].copy_from_slice(&checksum.to_be_bytes());
+        message
+    }
+
+    /// A packet from the server to the client, as the client received it.
+    fn quoted_ipv6(next_header: u8, payload: &[u8]) -> Vec<u8> {
+        let mut packet = vec![0x60, 0, 0, 0];
+        packet.extend((payload.len() as u16).to_be_bytes());
+        packet.extend([next_header, 60]);
+        packet.extend(nat64(SERVER));
+        packet.extend(CLIENT);
+        packet.extend(payload);
+        packet
+    }
+
+    /// An error quotes the echo request it is about: the quoted message
+    /// becomes the ICMPv6 one the client sent, checksum included.
+    #[test]
+    fn a_quoted_echo_request_becomes_the_one_the_client_sent() {
+        let datagram = to_ipv6_datagram();
+        let message = icmpv4_error(icmp::ICMPV4_TIME_EXCEEDED, 0, &quoted_ipv4_echo());
+        let translated = to_ipv6(&datagram, &message).unwrap();
+        assert_eq!(translated[..2], [icmp::ICMPV6_TIME_EXCEEDED, 0]);
+        assert_eq!(translated[4], 0, "no extension: no length");
+        let pseudo = ipv6_pseudo_header(&datagram.src, &datagram.dst, IPPROTO_ICMPV6, translated.len() as u32);
+        assert_eq!(Sum::of(&translated).add(pseudo).value(), 0xffff);
+
+        let quoted = &translated[ICMP_HLEN..];
+        assert_eq!(quoted.len(), IPV6_HLEN + 16);
+        assert_eq!((quoted[0] >> 4, quoted[6]), (6, IPPROTO_ICMPV6));
+        assert_eq!((&quoted[8..24], &quoted[24..40]), (&CLIENT[..], &nat64(SERVER)[..]));
+        let echo = &quoted[IPV6_HLEN..];
+        assert_eq!(echo[0], icmp::ICMPV6_ECHO_REQUEST);
+        let pseudo = ipv6_pseudo_header(&CLIENT, &nat64(SERVER), IPPROTO_ICMPV6, 16);
+        assert_eq!(Sum::of(echo).add(pseudo).value(), 0xffff);
+    }
+
+    #[test]
+    fn a_quoted_echo_reply_becomes_the_one_the_server_sent() {
+        let datagram = to_ipv4_datagram();
+        let mut reply = vec![icmp::ICMPV6_ECHO_REPLY, 0, 0, 0, 0x12, 0x34, 0, 1, 1, 2, 3, 4, 5, 6, 7, 8];
+        let pseudo = ipv6_pseudo_header(&nat64(SERVER), &CLIENT, IPPROTO_ICMPV6, 16);
+        let checksum = Sum::of(&reply).add(pseudo).checksum();
+        reply[2..4].copy_from_slice(&checksum.to_be_bytes());
+        // Administratively prohibited: a client's firewall.
+        let message = icmpv6_error(icmp::ICMPV6_DEST_UNREACHABLE, 1, &quoted_ipv6(IPPROTO_ICMPV6, &reply));
+        let translated = to_ipv4(&datagram, &message).unwrap();
+        assert_eq!(translated[..2], [icmp::ICMPV4_DEST_UNREACHABLE, 10]);
+        assert_eq!(Sum::of(&translated).value(), 0xffff);
+
+        let quoted = &translated[ICMP_HLEN..];
+        assert_eq!(quoted.len(), IPV4_HLEN + 16);
+        let header = Ipv4Header::from_bytes(quoted.first_chunk().unwrap());
+        assert_eq!((header.src, header.dst, header.protocol), (SERVER, POOL_ADDRESS, IPPROTO_ICMP));
+        assert_eq!((header.total_len(), header.ttl), (36, 60));
+        assert_eq!(Sum::of(&quoted[..IPV4_HLEN]).value(), 0xffff);
+        let echo = &quoted[IPV4_HLEN..];
+        assert_eq!(echo[0], icmp::ICMPV4_ECHO_REPLY);
+        assert_eq!(Sum::of(echo).value(), 0xffff);
+    }
+
+    /// A quoted TCP segment keeps a checksum that is valid for the
+    /// addresses the quoted packet now has.
+    #[test]
+    fn a_quoted_tcp_checksum_follows_the_addresses() {
+        let datagram = to_ipv4_datagram();
+        let mut segment = vec![0u8; 20];
+        segment[..4].copy_from_slice(&[0x01, 0xbb, 0xc0, 0x01]);
+        segment[12] = 0x50;
+        let pseudo = ipv6_pseudo_header(&nat64(SERVER), &CLIENT, 6, 20);
+        let checksum = Sum::of(&segment).add(pseudo).checksum();
+        segment[16..18].copy_from_slice(&checksum.to_be_bytes());
+        let message = icmpv6_error(icmp::ICMPV6_PACKET_TOO_BIG, 0, &quoted_ipv6(6, &segment));
+        let translated = to_ipv4(&datagram, &message).unwrap();
+        assert_eq!(translated[..2], [icmp::ICMPV4_DEST_UNREACHABLE, 4]);
+        let segment = &translated[ICMP_HLEN + IPV4_HLEN..];
+        let pseudo = ipv4_pseudo_header(&SERVER, &POOL_ADDRESS, 6, 20);
+        assert_eq!(Sum::of(segment).add(pseudo).value(), 0xffff);
+    }
+
+    #[test]
+    fn rejects_errors_it_cannot_vouch_for() {
+        let to_v6 = to_ipv6_datagram();
+        let valid = icmpv4_error(icmp::ICMPV4_TIME_EXCEEDED, 0, &quoted_ipv4_echo());
+        assert_eq!(to_ipv6(&to_v6, &valid[..ICMP_HLEN + IPV4_HLEN - 1]), Err(Rejection::Malformed));
+        let mut corrupted = valid.clone();
+        corrupted[30] ^= 1;
+        assert_eq!(to_ipv6(&to_v6, &corrupted), Err(Rejection::BadChecksum));
+        // An echo reply is no error, and a redirect has no translation.
+        let reply = icmpv4_error(icmp::ICMPV4_ECHO_REPLY, 0, &quoted_ipv4_echo());
+        assert_eq!(to_ipv6(&to_v6, &reply), Err(Rejection::Untranslatable));
+        assert_eq!(to_ipv6(&to_v6, &icmpv4_error(5, 0, &quoted_ipv4_echo())), Err(Rejection::Untranslatable));
+
+        // What is quoted is not an IPv4 packet, is not its first fragment,
+        // or quotes an error.
+        let quoted = |change: fn(&mut Vec<u8>)| {
+            let mut quoted = quoted_ipv4_echo();
+            change(&mut quoted);
+            icmpv4_error(icmp::ICMPV4_TIME_EXCEEDED, 0, &quoted)
+        };
+        assert_eq!(to_ipv6(&to_v6, &quoted(|packet| packet[0] = 0x65)), Err(Rejection::Malformed));
+        assert_eq!(to_ipv6(&to_v6, &quoted(|packet| packet[0] = 0x44)), Err(Rejection::Malformed));
+        assert_eq!(to_ipv6(&to_v6, &quoted(|packet| packet[0] = 0x4f)), Err(Rejection::Malformed));
+        assert_eq!(to_ipv6(&to_v6, &quoted(|packet| packet[7] = 185)), Err(Rejection::Malformed));
+        assert_eq!(
+            to_ipv6(&to_v6, &quoted(|packet| packet[IPV4_HLEN] = icmp::ICMPV4_DEST_UNREACHABLE)),
+            Err(Rejection::Malformed)
+        );
+
+        let to_v4 = to_ipv4_datagram();
+        let valid = icmpv6_error(icmp::ICMPV6_TIME_EXCEEDED, 0, &quoted_ipv6(IPPROTO_UDP, &[0; 8]));
+        assert!(to_ipv4(&to_v4, &valid).is_ok());
+        assert_eq!(to_ipv4(&to_v4, &valid[..ICMP_HLEN + IPV6_HLEN - 1]), Err(Rejection::Malformed));
+        let mut corrupted = valid.clone();
+        corrupted[50] ^= 1;
+        assert_eq!(to_ipv4(&to_v4, &corrupted), Err(Rejection::BadChecksum));
+        // A code without a translation.
+        let no_route = icmpv6_error(icmp::ICMPV6_DEST_UNREACHABLE, 7, &quoted_ipv6(IPPROTO_UDP, &[0; 8]));
+        assert_eq!(to_ipv4(&to_v4, &no_route), Err(Rejection::Untranslatable));
+        // The quoted packet is not IPv6, or carries what IPv4 cannot.
+        let mut other_version = quoted_ipv6(IPPROTO_UDP, &[0; 8]);
+        other_version[0] = 0x40;
+        let message = icmpv6_error(icmp::ICMPV6_TIME_EXCEEDED, 0, &other_version);
+        assert_eq!(to_ipv4(&to_v4, &message), Err(Rejection::Malformed));
+        for next_header in [0, 43, 44, 51, 59, 60, 135] {
+            let message = icmpv6_error(icmp::ICMPV6_TIME_EXCEEDED, 0, &quoted_ipv6(next_header, &[0; 8]));
+            assert_eq!(to_ipv4(&to_v4, &message), Err(Rejection::Untranslatable), "next header {next_header}");
+        }
+    }
+
+    /// A UDP datagram that was sent without a checksum has none when
+    /// quoted either: zero is not a sum to adjust.
+    #[test]
+    fn a_quoted_udp_datagram_without_checksum_keeps_none() {
+        let mut quoted = quoted_ipv4_udp();
+        quoted[IPV4_HLEN + 6..IPV4_HLEN + 8].fill(0);
+        let message = icmpv4_error(icmp::ICMPV4_DEST_UNREACHABLE, 3, &quoted);
+        let translated = to_ipv6(&to_ipv6_datagram(), &message).unwrap();
+        assert_eq!(translated[..2], [icmp::ICMPV6_DEST_UNREACHABLE, 4]);
+        let udp = &translated[ICMP_HLEN + IPV6_HLEN..];
+        assert_eq!(udp[6..8], [0, 0]);
+    }
 }

@@ -705,4 +705,26 @@ mod tests {
         discovery.advertised.retain(|known| known.expires > later);
         assert_eq!(discovery.select(current).unwrap().0, net("2001:db8:1::/96"));
     }
+
+    /// The log names where a prefix came from, never the prefix.
+    #[test]
+    fn a_source_is_named_by_its_specification() {
+        assert_eq!(Source::RouterAdvertisement.to_string(), "a router advertisement (RFC 8781)");
+        assert_eq!(Source::Dns64.to_string(), "DNS64 (RFC 7050)");
+    }
+
+    #[test]
+    fn a_failed_system_call_reports_its_error() {
+        check(0).unwrap();
+        check(3).unwrap();
+        // SAFETY: closing a descriptor that is not open only fails.
+        let error = check(unsafe { libc::close(-1) }).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EBADF));
+    }
+
+    #[tokio::test]
+    async fn waits_for_a_deadline_only_if_there_is_one() {
+        sleep_until(Some(Instant::now())).await;
+        assert!(tokio::time::timeout(Duration::from_millis(10), sleep_until(None)).await.is_err());
+    }
 }

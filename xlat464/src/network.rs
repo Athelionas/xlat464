@@ -141,7 +141,7 @@ impl Lan {
         Self::new(interfaces)
     }
 
-    fn new(interfaces: Vec<Interface>) -> Result<Self> {
+    pub(crate) fn new(interfaces: Vec<Interface>) -> Result<Self> {
         ensure!(!interfaces.is_empty(), "no LAN interface");
         for (position, interface) in interfaces.iter().enumerate() {
             // Two names of one device would give it two sets of translations.
@@ -917,6 +917,11 @@ fn pool_mtu(lan_mtu: u32) -> Result<u32> {
 
 #[cfg(test)]
 mod tests {
+    use rtnetlink::{
+        packet_core::DefaultNla,
+        packet_route::route::{RouteAddress, RouteFlags, RouteVia},
+    };
+
     use super::*;
 
     #[test]
@@ -969,5 +974,183 @@ mod tests {
         let recreated = Lan::new(vec![interface("lan0", 2, 1500, true), interface("wg0", 9, 1420, false)]).unwrap();
         assert!(resized.is_same_as(&loaded));
         assert!(!recreated.is_same_as(&loaded));
+    }
+
+    const TWO_DOMAINS: &str = r#"
+        interface = "lan0"
+        allowed_sources = ["2001:db8:1::/48"]
+
+        [[translation]]
+        interface = "lan0"
+        prefix = "64:ff9b::/96"
+        pool = "10.64.0.0/24"
+
+        [[translation]]
+        interface = "wg0"
+        prefix = "2001:db8:64::/96"
+        pool = "10.65.0.0/23"
+    "#;
+
+    fn metrics(route: &RouteMessage) -> Vec<RouteMetric> {
+        route
+            .attributes
+            .iter()
+            .find_map(|attribute| match attribute {
+                RouteAttribute::Metrics(metrics) => Some(metrics.clone()),
+                _ => None,
+            })
+            .expect("a route with metrics")
+    }
+
+    /// A pool is routed to the interface of its domain: through the
+    /// prefix's first address where a next hop is needed to resolve, and
+    /// with an MTU that leaves room for translation. The MTU is not
+    /// locked: a network manager must be able to remove the route.
+    #[test]
+    fn a_pool_is_routed_to_its_interface() {
+        let config: Config = TWO_DOMAINS.parse().unwrap();
+        let lan = Lan::new(vec![interface("lan0", 2, 1500, true), interface("wg0", 5, 1420, false)]).unwrap();
+        let (ethernet, tunnel) = (&config.translations[0], &config.translations[1]);
+        assert_eq!(lan.of(ethernet).unwrap().name, "lan0");
+        assert_eq!(lan.of(tunnel).unwrap().name, "wg0");
+
+        let route = pool_route(ethernet, lan.of(ethernet).unwrap()).unwrap();
+        assert_eq!((route.header.address_family, route.header.destination_prefix_length), (AddressFamily::Inet, 24));
+        let destination = RouteAttribute::Destination(RouteAddress::Inet(Ipv4Addr::new(10, 64, 0, 0)));
+        assert!(route.attributes.contains(&destination));
+        assert!(route.attributes.contains(&RouteAttribute::Oif(2)));
+        let next_hop = RouteAttribute::Via(RouteVia::Inet6("64:ff9b::".parse().unwrap()));
+        assert!(route.attributes.contains(&next_hop), "{:?}", route.attributes);
+        assert!(route.header.flags.contains(RouteFlags::Onlink));
+        assert_eq!(metrics(&route), [RouteMetric::Mtu(1472)]);
+
+        let route = pool_route(tunnel, lan.of(tunnel).unwrap()).unwrap();
+        assert_eq!(route.header.destination_prefix_length, 23);
+        assert!(route.attributes.contains(&RouteAttribute::Oif(5)));
+        assert!(!route.attributes.iter().any(|attribute| matches!(attribute, RouteAttribute::Via(_))));
+        assert!(!route.header.flags.contains(RouteFlags::Onlink));
+        assert_eq!(metrics(&route), [RouteMetric::Mtu(1392)]);
+
+        assert!(pool_route(tunnel, &interface("ppp0", 6, 1000, false)).is_err(), "below the IPv6 minimum");
+        // More translations than interfaces is a configuration the loader
+        // never passes on.
+        let alone = Lan::new(vec![interface("lan0", 2, 1500, true)]).unwrap();
+        assert!(alone.of(tunnel).is_err());
+    }
+
+    /// A CLAT's default route yields to any the network provides, and
+    /// names the source that the egress program translates.
+    #[test]
+    fn a_clat_routes_ipv4_through_the_uplink() {
+        let route = clat_route(&interface("wlan0", 3, 1500, true)).unwrap();
+        assert_eq!((route.header.address_family, route.header.destination_prefix_length), (AddressFamily::Inet, 0));
+        assert!(route.attributes.contains(&RouteAttribute::Oif(3)));
+        assert!(route.attributes.contains(&RouteAttribute::Priority(CLAT_ROUTE_METRIC)));
+        assert!(route.attributes.contains(&RouteAttribute::PrefSource(RouteAddress::Inet(CLAT_IPV4))));
+        assert!(route.attributes.contains(&RouteAttribute::Gateway(RouteAddress::Inet(CLAT_GATEWAY))));
+        assert!(route.header.flags.contains(RouteFlags::Onlink));
+        assert_eq!(metrics(&route), [RouteMetric::Mtu(1472)]);
+
+        // A layer-3 uplink (mobile broadband) resolves no next hop.
+        let route = clat_route(&interface("wwan0", 4, 1430, false)).unwrap();
+        assert!(!route.attributes.iter().any(|attribute| matches!(attribute, RouteAttribute::Gateway(_))));
+        assert_eq!(metrics(&route), [RouteMetric::Mtu(1402)]);
+        assert!(clat_route(&interface("wwan0", 4, 1200, false)).is_err());
+    }
+
+    /// What was removed is recognised as ours by what it is, not by
+    /// properties another program may have changed.
+    #[test]
+    fn an_installed_object_is_recognised_whatever_its_properties() {
+        let config: Config = TWO_DOMAINS.parse().unwrap();
+        let (first, second) = (&config.translations[0], &config.translations[1]);
+        let route =
+            |translation, mtu| Installed::Route(pool_route(translation, &interface("lan0", 2, mtu, true)).unwrap());
+        assert!(route(first, 1500).is_same_object(&route(first, 9000)), "another MTU, the same route");
+        assert!(!route(first, 1500).is_same_object(&route(second, 1500)), "another destination");
+        let mut other_table = pool_route(first, &interface("lan0", 2, 1500, true)).unwrap();
+        other_table.header.table = 100;
+        assert!(!route(first, 1500).is_same_object(&Installed::Route(other_table)));
+        let mut other_length = pool_route(first, &interface("lan0", 2, 1500, true)).unwrap();
+        other_length.header.destination_prefix_length = 25;
+        assert!(!route(first, 1500).is_same_object(&Installed::Route(other_length)));
+
+        let neighbour = |ifindex, address: Ipv4Addr| {
+            let mut message = NeighbourMessage::default();
+            message.header.ifindex = ifindex;
+            message.header.family = AddressFamily::Inet;
+            message.header.state = NeighbourState::Permanent;
+            message.attributes.push(NeighbourAttribute::Destination(address.into()));
+            message
+        };
+        let gateway = Installed::Neighbour(neighbour(3, CLAT_GATEWAY));
+        let mut stale = neighbour(3, CLAT_GATEWAY);
+        stale.header.state = NeighbourState::Stale;
+        assert!(gateway.is_same_object(&Installed::Neighbour(stale)));
+        assert!(!gateway.is_same_object(&Installed::Neighbour(neighbour(4, CLAT_GATEWAY))));
+        assert!(!gateway.is_same_object(&Installed::Neighbour(neighbour(3, CLAT_IPV4))));
+        assert!(!gateway.is_same_object(&route(first, 1500)) && !route(first, 1500).is_same_object(&gateway));
+
+        // A removed IPv6 route may be the one to the NAT64 prefix.
+        assert!(!Removed(route(first, 1500)).is_ipv6_route());
+        assert!(!Removed(gateway).is_ipv6_route());
+        let mut ipv6 = RouteMessage::default();
+        ipv6.header.address_family = AddressFamily::Inet6;
+        assert!(Removed(Installed::Route(ipv6)).is_ipv6_route());
+    }
+
+    #[test]
+    fn reads_what_a_link_message_says() {
+        let mut link = LinkMessage::default();
+        link.header.index = 7;
+        assert_eq!(link_name(&link), "interface 7");
+        assert_eq!(mac_address(&link), None);
+        assert_eq!(u32_attribute(&link, IFLA_GRO_MAX_SIZE), None);
+        assert!(!is_link_up(&link));
+
+        link.attributes.push(LinkAttribute::IfName("lan0".to_owned()));
+        link.attributes.push(LinkAttribute::Address(vec![2, 0, 0, 0, 0, 1]));
+        link.attributes
+            .push(LinkAttribute::Other(DefaultNla::new(IFLA_GRO_MAX_SIZE, 65_536u32.to_ne_bytes().to_vec())));
+        // An attribute of another size is not the number it is taken for.
+        link.attributes.push(LinkAttribute::Other(DefaultNla::new(IFLA_GRO_IPV4_MAX_SIZE, vec![0; 8])));
+        assert_eq!(link_name(&link), "lan0");
+        assert_eq!(mac_address(&link), Some([2, 0, 0, 0, 0, 1]));
+        assert_eq!(u32_attribute(&link, IFLA_GRO_MAX_SIZE), Some(65_536));
+        assert_eq!(u32_attribute(&link, IFLA_GRO_IPV4_MAX_SIZE), None);
+
+        // An address that is not an Ethernet one (InfiniBand has 20 bytes).
+        let mut other = LinkMessage::default();
+        other.attributes.push(LinkAttribute::Address(vec![0; 20]));
+        assert_eq!(mac_address(&other), None);
+
+        // Administratively up is not enough: the carrier must be there.
+        link.header.flags = LinkFlags::Up;
+        assert!(!is_link_up(&link));
+        link.header.flags = LinkFlags::Up | LinkFlags::LowerUp;
+        assert!(is_link_up(&link));
+    }
+
+    #[test]
+    fn a_clat_address_is_its_identifier_in_the_prefix() {
+        let prefix = Ipv6Net::containing("2001:db8:1:2::".parse().unwrap(), 64);
+        assert_eq!(
+            address_in(&prefix, 0x0123_4567_89ab_cdef),
+            "2001:db8:1:2:123:4567:89ab:cdef".parse::<Ipv6Addr>().unwrap()
+        );
+        assert_eq!(address_in(&prefix, 1), "2001:db8:1:2::1".parse::<Ipv6Addr>().unwrap());
+        for _ in 0..16 {
+            assert_ne!(random_interface_id().unwrap(), 0, "zero is the subnet-router anycast address");
+        }
+        assert!(is_unique_local("fd00:db8::1".parse().unwrap()) && is_unique_local("fc00::1".parse().unwrap()));
+        assert!(!is_unique_local("2001:db8::1".parse().unwrap()) && !is_unique_local("fe80::1".parse().unwrap()));
+    }
+
+    #[test]
+    fn an_interface_is_ethernet_by_its_link_header() {
+        assert!(interface("lan0", 2, 1500, true).is_ethernet());
+        assert!(!interface("wg0", 5, 1420, false).is_ethernet());
+        let lan = Lan::new(vec![interface("lan0", 2, 1500, true)]).unwrap();
+        assert_eq!(lan.interfaces(), [interface("lan0", 2, 1500, true)]);
     }
 }

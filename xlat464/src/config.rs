@@ -903,4 +903,19 @@ mod tests {
         assert!(with("interface =", "colour = 1\ninterface =").is_err());
         assert!(with("allowed_sources", "mapping_timeout_secs = 5\nallowed_sources").is_err());
     }
+
+    #[test]
+    fn a_file_is_named_in_what_is_wrong_with_it() {
+        let dir = std::env::temp_dir().join(format!("xlat464-config-load-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("nat64.toml");
+        let missing = format!("{:#}", Config::load(&file).unwrap_err());
+        assert!(missing.contains("reading") && missing.contains("nat64.toml"), "{missing}");
+        std::fs::write(&file, VALID).unwrap();
+        assert_eq!(Config::load(&file).unwrap(), VALID.parse().unwrap());
+        std::fs::write(&file, VALID.replace("10.64.0.0/24", "10.64.0.0/33")).unwrap();
+        let invalid = format!("{:#}", Config::load(&file).unwrap_err());
+        assert!(invalid.contains("in ") && invalid.contains("nat64.toml"), "{invalid}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

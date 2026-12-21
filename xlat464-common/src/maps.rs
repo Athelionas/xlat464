@@ -519,4 +519,88 @@ mod tests {
             assert_eq!(inject_ifindex(mac), ifindex);
         }
     }
+
+    #[test]
+    fn a_binding_is_found_again_by_its_key() {
+        let client = [0x20, 0x01, 0x0d, 0xb8, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10];
+        let dynamic = Binding::new(client, 3, 1_000, 0);
+        assert!(dynamic.is_active() && !dynamic.is_static());
+        assert_eq!(dynamic.key(), ClientKey { ipv6: client, domain: 3 });
+        assert_eq!(dynamic.last_seen_ns, 1_000);
+        let fixed = Binding::new(client, 3, 0, BINDING_STATIC);
+        assert!(fixed.is_active() && fixed.is_static());
+        // One client has one address in each domain.
+        assert_ne!(dynamic.key(), Binding::new(client, 4, 1_000, 0).key());
+        assert!(!Binding::EMPTY.is_active() && !Binding::EMPTY.is_static());
+        assert_eq!(Binding::EMPTY, Binding::default());
+    }
+
+    /// Identifications repeat: what was decided about a datagram holds only
+    /// while its fragments can still arrive.
+    #[test]
+    fn a_datagram_state_lapses_with_the_reassembly_timeout() {
+        let state = DatagramState::new(datagram_state::SLOW, 1_000);
+        assert_eq!(state.current(1_000), Some(datagram_state::SLOW));
+        assert_eq!(state.current(1_000 + DATAGRAM_TIMEOUT_NS - 1), Some(datagram_state::SLOW));
+        assert_eq!(state.current(1_000 + DATAGRAM_TIMEOUT_NS), None);
+        assert_eq!(state.current(u64::MAX), None);
+        // Another CPU may have read the clock earlier than the one that set it.
+        assert_eq!(state.current(999), None);
+        // An entry that was never set concerns no datagram.
+        assert_eq!(DatagramState::default().current(DATAGRAM_TIMEOUT_NS), None);
+    }
+
+    /// `status` prints every counter by name: names are unique, in the
+    /// style of the others, and each has an explanation.
+    #[test]
+    fn every_counter_has_a_name_of_its_own() {
+        assert_eq!(Counter::ALL.len() as u32, Counter::COUNT);
+        for (index, &counter) in Counter::ALL.iter().enumerate() {
+            assert_eq!(counter as usize, index, "the index into STATS is the position");
+            let name = counter.name();
+            assert!(!name.is_empty() && name.bytes().all(|byte| byte.is_ascii_lowercase() || b"_46".contains(&byte)));
+            assert!(!counter.help().is_empty(), "{name}");
+            assert!(Counter::ALL[..index].iter().all(|other| other.name() != name), "{name} is used twice");
+        }
+    }
+
+    /// The layouts the eBPF programs and the daemon exchange through maps:
+    /// a change of size is a change of both, and of the handover.
+    #[test]
+    fn map_values_have_the_sizes_both_sides_expect() {
+        assert_eq!(size_of::<ClientKey>(), 20);
+        assert_eq!(size_of::<Binding>(), 32);
+        assert_eq!(size_of::<Domain>(), 44);
+        assert_eq!(size_of::<ClatSettings>(), 24);
+        assert_eq!(size_of::<DatagramState>(), 16);
+        assert_eq!(size_of::<PuntRecord>(), PuntHeader::LEN + PUNT_MAX_PACKET);
+        // Padded to the alignment of the header.
+        assert_eq!(size_of::<LargePuntRecord>(), (PuntHeader::LEN + PUNT_MAX_LARGE_PACKET).next_multiple_of(4));
+        assert!(PUNT_RING_SIZE.is_power_of_two(), "the kernel requires it of a ring buffer");
+    }
+
+    #[test]
+    fn slots_of_a_domain_wrap_like_the_data_path_computes_them() {
+        // A pool at the very end of the address space, with the last slots.
+        let domain = Domain { pool_base: u32::MAX - 3, pool_size: 4, slot_base: u32::MAX - 3, ..Domain::default() };
+        assert_eq!(domain.slot_of(u32::MAX), Some(u32::MAX));
+        assert_eq!(domain.slot_of(0), None);
+        assert_eq!(domain.pool_address(u32::MAX), [255, 255, 255, 255]);
+        assert!(domain.owns_slot(u32::MAX) && !domain.owns_slot(0));
+        // A domain without a pool (a CLAT's) owns no slot.
+        assert!(!Domain::default().owns_slot(0));
+        assert_eq!(Domain::default().slot_of(0), None);
+    }
+
+    /// The trie matches from the first byte: the interface index is
+    /// written in network byte order, whatever the host's.
+    #[test]
+    fn a_source_key_starts_with_the_interface_index() {
+        let address = [0x20, 0x01, 0x0d, 0xb8, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10];
+        let key = source_key(0x0102_0304, &address);
+        assert_eq!(key[..4], [1, 2, 3, 4]);
+        assert_eq!(key[4..], address);
+        assert_eq!(SOURCE_KEY_IFINDEX_BITS as usize, 4 * 8);
+        assert_ne!(source_key(2, &address), source_key(3, &address));
+    }
 }

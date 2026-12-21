@@ -205,4 +205,16 @@ mod tests {
         let got = kernel_apply_diff(field.to_be_bytes(), delta.to_kernel());
         assert_eq!(u16::from_be_bytes(got), expected);
     }
+
+    /// RFC 768: a computed checksum of zero is transmitted as all ones,
+    /// because a zero field says that there is none.
+    #[test]
+    fn a_udp_checksum_is_never_zero() {
+        let sums_to_all_ones = Sum::of(&[0xff, 0xff]);
+        assert_eq!(sums_to_all_ones.checksum(), 0);
+        assert_eq!(sums_to_all_ones.udp_checksum(), 0xffff);
+        let other = Sum::of(&[0x12, 0x34]);
+        assert_eq!(other.udp_checksum(), other.checksum());
+        assert_eq!(other.udp_checksum(), 0xedcb);
+    }
 }

@@ -56,3 +56,35 @@ pub const fn pseudo_header_checksum_offset(protocol: u8) -> Option<usize> {
 pub const fn is_untranslatable_next_header(next_header: u8) -> bool {
     matches!(next_header, IPPROTO_AH | IPPROTO_NONE | IPPROTO_MOBILITY | IPPROTO_HIP | IPPROTO_SHIM6)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// RFC 7915 §5.1: what is skipped, what is refused, and what is carried
+    /// as a payload are three different sets.
+    #[test]
+    fn extension_headers_are_skipped_or_refused_never_both() {
+        for next_header in 0..=255u8 {
+            let skipped = matches!(next_header, 0 | 43 | 44 | 60);
+            let refused = matches!(next_header, 51 | 59 | 135 | 139 | 140);
+            assert_eq!(is_skippable_extension_header(next_header), skipped, "{next_header}");
+            assert_eq!(is_untranslatable_next_header(next_header), refused, "{next_header}");
+        }
+        // ESP is opaque but translates: its checksum covers no addresses.
+        assert!(!is_skippable_extension_header(IPPROTO_ESP) && !is_untranslatable_next_header(IPPROTO_ESP));
+    }
+
+    #[test]
+    fn checksums_over_a_pseudo_header_are_found_at_their_offsets() {
+        for protocol in 0..=255u8 {
+            let expected = match protocol {
+                6 => Some(16),
+                17 | 33 | 136 => Some(6),
+                // ICMP is translated as a whole; the rest carries no addresses.
+                _ => None,
+            };
+            assert_eq!(pseudo_header_checksum_offset(protocol), expected, "protocol {protocol}");
+        }
+    }
+}

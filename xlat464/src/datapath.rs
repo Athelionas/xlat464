@@ -464,4 +464,101 @@ mod tests {
         let on_link = Config { allow_on_link: true, ..config };
         assert!(restorable(&on_link, &kept("2001:db8:2::10", "10.64.0.7")).is_some());
     }
+
+    fn interface(name: &str, index: u32, ethernet: bool) -> Interface {
+        Interface {
+            name: name.to_owned(),
+            index,
+            mtu: 1500,
+            link_header_len: if ethernet { 14 } else { 0 },
+            mac: ethernet.then_some([2, 0, 0, 0, 0, index as u8]),
+        }
+    }
+
+    /// What the programs are told about the domains: each with the index
+    /// of its own interface, and slots numbered across the pools.
+    #[test]
+    fn describes_the_domains_to_the_data_path() {
+        let config: Config = r#"
+            interface = "lan0"
+            allowed_sources = ["2001:db8:1::/48"]
+            [[translation]]
+            interface = "lan0"
+            prefix = "64:ff9b::/96"
+            pool = "10.64.0.0/24"
+            [[translation]]
+            interface = "wg0"
+            prefix = "2001:db8:64::/96"
+            pool = "10.65.0.0/23"
+            allow_non_global = true
+        "#
+        .parse()
+        .unwrap();
+        let lan = Lan::new(vec![interface("lan0", 2, true), interface("wg0", 5, false)]).unwrap();
+        let domains = domains(&config, &lan).unwrap();
+        assert_eq!(domains.len(), 2);
+        let expected = Domain {
+            prefix: "64:ff9b::".parse::<Ipv6Addr>().unwrap().octets(),
+            prefix_len: 96,
+            pool_base: u32::from_be_bytes([10, 64, 0, 0]),
+            pool_size: 256,
+            slot_base: 0,
+            allow_non_global: 0,
+            ifindex: 2,
+            index: 0,
+        };
+        assert_eq!(domains[0], expected);
+        let expected = Domain {
+            prefix: "2001:db8:64::".parse::<Ipv6Addr>().unwrap().octets(),
+            prefix_len: 96,
+            pool_base: u32::from_be_bytes([10, 65, 0, 0]),
+            pool_size: 512,
+            slot_base: 256,
+            allow_non_global: 1,
+            ifindex: 5,
+            index: 1,
+        };
+        assert_eq!(domains[1], expected);
+        // Every slot belongs to exactly one domain.
+        assert!(domains[0].owns_slot(255) && !domains[0].owns_slot(256));
+        assert!(domains[1].owns_slot(256) && domains[1].owns_slot(767) && !domains[1].owns_slot(768));
+
+        // An interface the configuration names is missing from the LAN.
+        let alone = Lan::new(vec![interface("lan0", 2, true)]).unwrap();
+        assert!(super::domains(&config, &alone).is_err());
+    }
+
+    /// A CLAT has one domain: the NAT64 prefix on the uplink, and no pool.
+    #[test]
+    fn a_clat_has_one_domain_without_a_pool() {
+        let config: Config = r#"
+            [clat]
+            interface = "wlan0"
+            prefix = "64:ff9b::/96"
+        "#
+        .parse()
+        .unwrap();
+        let uplink = Lan::new(vec![interface("wlan0", 3, true)]).unwrap();
+        let domains = domains(&config, &uplink).unwrap();
+        assert_eq!(domains.len(), 1);
+        assert_eq!(domains[0].prefix, "64:ff9b::".parse::<Ipv6Addr>().unwrap().octets());
+        assert_eq!((domains[0].prefix_len, domains[0].ifindex), (96, 3));
+        assert_eq!((domains[0].pool_size, domains[0].slot_base, domains[0].index), (0, 0, 0));
+
+        // Until the prefix is discovered there is nothing to load.
+        let undiscovered: Config = "[clat]\ninterface = \"wlan0\"\n".parse().unwrap();
+        assert!(super::domains(&undiscovered, &uplink).is_err());
+    }
+
+    /// An allowed prefix is matched per interface: the interface index
+    /// comes first in the key, and counts as part of its length.
+    #[test]
+    fn an_allowed_source_is_keyed_by_interface_then_prefix() {
+        let prefix = Ipv6Net::containing("2001:db8:1::".parse().unwrap(), 48);
+        let key = key(0x0102_0304, &prefix);
+        assert_eq!(key.prefix_len(), 32 + 48);
+        let data = key.data();
+        assert_eq!(data[..4], [1, 2, 3, 4]);
+        assert_eq!(data[4..], prefix.addr.octets());
+    }
 }

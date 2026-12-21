@@ -207,4 +207,39 @@ mod tests {
         assert_eq!(read_record(&file), None);
         fs::remove_file(&file).unwrap();
     }
+
+    /// One file per instance: two translators on one host have two TAP
+    /// devices, and so two records.
+    #[test]
+    fn an_instance_is_found_by_its_tap_device() {
+        let config: Config = r#"
+            interface = "lan0"
+            allowed_sources = ["2001:db8:1::/48"]
+            tap_name = "xlat-test0"
+
+            [[translation]]
+            prefix = "64:ff9b::/96"
+            pool = "10.64.0.0/24"
+        "#
+        .parse()
+        .unwrap();
+        assert_eq!(state_file(&config), Path::new("/run/xlat464/xlat-test0.state"));
+    }
+
+    #[test]
+    fn a_state_is_for_root_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("xlat464-state-dir-{}", std::process::id()));
+        let file = dir.join("instance.state");
+        write_state(&file, RUNNING).unwrap();
+        assert_eq!(fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(read_record(&file), Some((std::process::id(), RUNNING.to_owned())));
+        // A longer state does not survive a shorter one.
+        write_state(&file, "waiting for the uplink").unwrap();
+        write_state(&file, "up").unwrap();
+        assert_eq!(read_state(&file).as_deref(), Some("up"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }

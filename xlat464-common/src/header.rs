@@ -502,4 +502,71 @@ mod tests {
         let ipv4 = Ipv4Header { flags_offset: IPV4_FLAG_DF.to_be_bytes(), ..Default::default() };
         assert_eq!(ipv4.fragment(), None);
     }
+
+    #[test]
+    fn a_fragment_knows_its_place_in_the_datagram() {
+        let first = Fragment::new(7, 0, true);
+        assert!(first.is_first() && !first.is_atomic() && first.more());
+        let middle = Fragment::new(7, 185, true);
+        assert!(!middle.is_first() && !middle.is_atomic());
+        let last = Fragment::new(7, 370, false);
+        assert!(!last.is_first() && !last.is_atomic() && !last.more());
+        // RFC 6946: a Fragment header on a datagram that is not fragmented.
+        let atomic = Fragment::new(7, 0, false);
+        assert!(atomic.is_first() && atomic.is_atomic());
+    }
+
+    #[test]
+    fn ipv4_fragment_fields_round_trip() {
+        for fragment in [Fragment::new(0x1234, 0, true), Fragment::new(0x1234, 0x1fff, false)] {
+            let header = Ipv4Header {
+                id: (fragment.id as u16).to_be_bytes(),
+                flags_offset: Ipv4Header::fragment_fields(fragment),
+                ..Ipv4Header::default()
+            };
+            assert_eq!(header.fragment(), Some(fragment));
+        }
+        // DF alone is not fragmentation.
+        let unfragmented = Ipv4Header { flags_offset: IPV4_FLAG_DF.to_be_bytes(), ..Ipv4Header::default() };
+        assert_eq!(unfragmented.fragment(), None);
+    }
+
+    #[test]
+    fn only_icmp_changes_its_protocol_number() {
+        for protocol in 0..=255u8 {
+            let to_ipv4 = if protocol == IPPROTO_ICMPV6 { IPPROTO_ICMP } else { protocol };
+            let to_ipv6 = if protocol == IPPROTO_ICMP { IPPROTO_ICMPV6 } else { protocol };
+            assert_eq!(ipv4_protocol_for(protocol), to_ipv4);
+            assert_eq!(ipv6_next_header_for(protocol), to_ipv6);
+        }
+    }
+
+    #[test]
+    fn addresses_and_ether_type_read_in_network_order() {
+        let header = Ipv4Header { src: [192, 0, 2, 1], dst: [198, 51, 100, 2], ..Ipv4Header::default() };
+        assert_eq!((header.src_u32(), header.dst_u32()), (0xc000_0201, 0xc633_6402));
+        let frame = EthHeader { ether_type: [0x86, 0xdd], ..EthHeader::default() };
+        assert_eq!(frame.ether_type(), crate::proto::ETH_P_IPV6);
+    }
+
+    /// The checksum an option-less header gets verifies as the receiver
+    /// checks it: the whole header sums to all ones.
+    #[test]
+    fn a_filled_header_checksum_verifies() {
+        let mut header = Ipv4Header {
+            version_ihl: 0x45,
+            tos: 0x10,
+            total_len: 1500u16.to_be_bytes(),
+            id: [0xab, 0xcd],
+            flags_offset: IPV4_FLAG_DF.to_be_bytes(),
+            ttl: 63,
+            protocol: 6,
+            checksum: [0xff, 0xff],
+            src: [10, 64, 0, 5],
+            dst: [192, 0, 2, 2],
+        };
+        header.fill_checksum();
+        assert_eq!(Sum::of(&header.to_bytes()).value(), 0xffff);
+        assert_ne!(header.checksum, [0xff, 0xff], "the stale value is not part of the sum");
+    }
 }

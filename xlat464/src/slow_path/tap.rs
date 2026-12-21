@@ -41,9 +41,42 @@ impl Tap {
         Ok(Self { file })
     }
 
+    /// A stand-in whose frames go to `file`, for tests of what is sent.
+    #[cfg(test)]
+    pub fn to(file: File) -> Self {
+        Self { file }
+    }
+
     /// Sends one Ethernet frame into the kernel, as if received on the device.
     pub fn send(&self, frame: &[u8]) -> io::Result<()> {
         let written = (&self.file).write(frame)?;
         if written == frame.len() { Ok(()) } else { Err(io::Error::from(io::ErrorKind::WriteZero)) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::{fd::OwnedFd, unix::net::UnixDatagram};
+
+    use super::*;
+
+    #[test]
+    fn refuses_a_name_the_kernel_would_truncate() {
+        // Checked before the device file is opened: another interface's
+        // name could be what remains.
+        let error = Tap::create("xlat464-slowpath").err().expect("sixteen bytes do not fit");
+        assert!(error.to_string().contains("too long"), "{error}");
+    }
+
+    #[test]
+    fn sends_whole_frames_or_reports_it() {
+        let (ours, theirs) = UnixDatagram::pair().unwrap();
+        let tap = Tap::to(File::from(OwnedFd::from(ours)));
+        tap.send(&[1, 2, 3]).unwrap();
+        let mut frame = [0; 16];
+        assert_eq!(theirs.recv(&mut frame).unwrap(), 3);
+        assert_eq!(frame[..3], [1, 2, 3]);
+        drop(theirs);
+        assert!(tap.send(&[1, 2, 3]).is_err());
     }
 }

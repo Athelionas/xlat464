@@ -395,4 +395,127 @@ mod tests {
         assert_eq!((piece.offset, piece.more, piece.data.len()), (16, false, 16));
         assert_eq!(piece.meta.carried.hop_limit, 64);
     }
+
+    #[test]
+    fn rejects_packets_that_are_not_what_their_record_says() {
+        let to_ipv4 = PuntHeader { direction: PUNT_TO_IPV4, ..PuntHeader::default() };
+        let to_ipv6 = PuntHeader { direction: PUNT_TO_IPV6, ..PuntHeader::default() };
+        let mut ipv6 = vec![0u8; 48];
+        ipv6[0] = 0x60;
+        ipv6[4..6].copy_from_slice(&8u16.to_be_bytes());
+        ipv6[6] = IPPROTO_ICMPV6;
+        let mut ipv4 = vec![0u8; 28];
+        ipv4[0] = 0x45;
+        ipv4[2..4].copy_from_slice(&28u16.to_be_bytes());
+        assert!(parse(&to_ipv4, &ipv6).is_ok() && parse(&to_ipv6, &ipv4).is_ok());
+
+        let unknown = PuntHeader { direction: 5, ..PuntHeader::default() };
+        assert_eq!(parse(&unknown, &ipv6).err(), Some(Rejection::Malformed));
+        // The other version's packet, and less than a header.
+        assert_eq!(parse(&to_ipv4, &ipv4).err(), Some(Rejection::Malformed));
+        assert_eq!(parse(&to_ipv6, &ipv6).err(), Some(Rejection::Malformed));
+        assert_eq!(parse(&to_ipv4, &ipv6[..39]).err(), Some(Rejection::Malformed));
+        assert_eq!(parse(&to_ipv6, &ipv4[..19]).err(), Some(Rejection::Malformed));
+        // A payload length the packet does not have.
+        assert_eq!(parse(&to_ipv4, &ipv6[..47]).err(), Some(Rejection::Malformed));
+        assert_eq!(parse(&to_ipv6, &ipv4[..27]).err(), Some(Rejection::Malformed));
+
+        let mut short_header = ipv4.clone();
+        short_header[0] = 0x44;
+        assert_eq!(parse(&to_ipv6, &short_header).err(), Some(Rejection::Malformed));
+        let mut shorter_than_its_header = ipv4.clone();
+        shorter_than_its_header[0] = 0x46;
+        shorter_than_its_header[2..4].copy_from_slice(&20u16.to_be_bytes());
+        assert_eq!(parse(&to_ipv6, &shorter_than_its_header).err(), Some(Rejection::Malformed));
+
+        // An extension header that ends outside the packet, a Fragment
+        // header cut short, and extension headers behind one.
+        let mut extension = ipv6.clone();
+        extension[6] = IPPROTO_HOPOPTS;
+        extension[41] = 1;
+        assert_eq!(parse(&to_ipv4, &extension).err(), Some(Rejection::Malformed));
+        let mut fragment = ipv6.clone();
+        fragment[6] = IPPROTO_FRAGMENT;
+        fragment[4..6].copy_from_slice(&4u16.to_be_bytes());
+        assert_eq!(parse(&to_ipv4, &fragment[..44]).err(), Some(Rejection::Malformed));
+        fragment[4..6].copy_from_slice(&8u16.to_be_bytes());
+        fragment[40] = IPPROTO_ROUTING;
+        assert_eq!(parse(&to_ipv4, &fragment).err(), Some(Rejection::Untranslatable));
+    }
+
+    #[test]
+    fn ipv4_options_are_not_part_of_the_payload() {
+        let mut packet = vec![0u8; 24 + 8 + 4];
+        packet[0] = 0x46;
+        packet[2..4].copy_from_slice(&32u16.to_be_bytes());
+        packet[1] = 0xb8;
+        packet[9] = IPPROTO_UDP;
+        packet[24..32].fill(0xaa);
+        let header = PuntHeader { direction: PUNT_TO_IPV6, ifindex: 3, ..PuntHeader::default() };
+        let (key, piece) = parse(&header, &packet).unwrap();
+        assert_eq!(piece.data, [0xaa; 8], "neither the option nor what follows the packet");
+        assert_eq!((piece.offset, piece.more), (0, false));
+        assert_eq!((piece.meta.carried.class, piece.meta.ifindex, key.protocol), (0xb8, 3, IPPROTO_UDP));
+    }
+
+    #[test]
+    fn only_echo_and_udp_are_translated_here() {
+        // Too short for an ICMP header, in both directions.
+        assert_eq!(translate(&to_ipv4(), &[icmp::ICMPV6_ECHO_REQUEST; 7]), Err(Rejection::Malformed));
+        assert_eq!(translate(&to_ipv6(IPPROTO_ICMP), &[icmp::ICMPV4_ECHO_REPLY; 7]), Err(Rejection::Malformed));
+        // Neighbour discovery has no IPv4 counterpart.
+        let datagram = to_ipv4();
+        let pseudo = ipv6_pseudo_header(&datagram.original_src, &datagram.original_dst, IPPROTO_ICMPV6, 32);
+        assert_eq!(translate(&datagram, &echo(135, 32, pseudo)), Err(Rejection::Untranslatable));
+        let mut corrupted = echo(icmp::ICMPV6_ECHO_REQUEST, 32, pseudo);
+        corrupted[20] ^= 1;
+        assert_eq!(translate(&datagram, &corrupted), Err(Rejection::BadChecksum));
+        // TCP is translated by the data path alone, and UDP towards IPv4
+        // has its checksum already.
+        assert_eq!(translate(&to_ipv6(6), &[0; 20]), Err(Rejection::Untranslatable));
+        assert_eq!(
+            translate(&Datagram { protocol: IPPROTO_UDP, ..to_ipv4() }, &[0; 8]),
+            Err(Rejection::Untranslatable)
+        );
+        assert_eq!(translate(&Datagram { direction: 5, ..to_ipv4() }, &[0; 8]), Err(Rejection::Untranslatable));
+    }
+
+    /// A datagram that has a checksum is verified before it gets the new
+    /// one: a corrupted datagram must not arrive with a valid checksum.
+    #[test]
+    fn verifies_a_udp_checksum_before_replacing_it() {
+        let datagram = to_ipv6(IPPROTO_UDP);
+        let mut segment: Vec<u8> = (0..64).map(|i| (i * 7) as u8).collect();
+        segment[4..6].copy_from_slice(&64u16.to_be_bytes());
+        segment[6..8].fill(0);
+        let pseudo = ipv4_pseudo_header(&SERVER, &POOL_ADDRESS, IPPROTO_UDP, 64);
+        let checksum = Sum::of(&segment).add(pseudo).udp_checksum();
+        segment[6..8].copy_from_slice(&checksum.to_be_bytes());
+        let (protocol, translated) = translate(&datagram, &segment).unwrap();
+        assert_eq!(protocol, IPPROTO_UDP);
+        let pseudo = ipv6_pseudo_header(&datagram.src, &datagram.dst, IPPROTO_UDP, 64);
+        assert_eq!(Sum::of(&translated).add(pseudo).value(), 0xffff);
+        assert_eq!(translated[8..], segment[8..]);
+
+        let mut corrupted = segment.clone();
+        corrupted[40] ^= 1;
+        assert_eq!(translate(&datagram, &corrupted), Err(Rejection::BadChecksum));
+        // A length field that is not the datagram's, and less than a header.
+        let mut other_length = segment.clone();
+        other_length[4..6].copy_from_slice(&63u16.to_be_bytes());
+        assert_eq!(translate(&datagram, &other_length), Err(Rejection::Malformed));
+        assert_eq!(translate(&datagram, &segment[..7]), Err(Rejection::Malformed));
+    }
+
+    #[test]
+    fn a_datagram_knows_its_ipv4_addresses() {
+        let datagram = Datagram { quoted_src: padded([198, 51, 100, 1]), quoted_dst: padded(SERVER), ..to_ipv4() };
+        assert_eq!((datagram.src_ipv4(), datagram.dst_ipv4()), (POOL_ADDRESS, SERVER));
+        assert_eq!((datagram.quoted_src_ipv4(), datagram.quoted_dst_ipv4()), ([198, 51, 100, 1], SERVER));
+        // Fragments of one datagram share a key; another identification,
+        // or the other direction, is another datagram.
+        assert_eq!(datagram.key(7), datagram.key(7));
+        assert_ne!(datagram.key(7), datagram.key(8));
+        assert_ne!(datagram.key(7), Datagram { direction: PUNT_TO_IPV6, ..datagram }.key(7));
+    }
 }

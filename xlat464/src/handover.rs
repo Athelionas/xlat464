@@ -173,4 +173,51 @@ mod tests {
         assert_eq!(program_file(Some("xlat464".into())).unwrap(), env::current_exe().unwrap());
         assert_eq!(program_file(None).unwrap(), env::current_exe().unwrap());
     }
+
+    /// A memory file as `restart` leaves it to the new program, and the
+    /// value of the variable that names it.
+    fn memory_file(contents: &[u8]) -> OsString {
+        // SAFETY: the name is a valid C string.
+        let descriptor = unsafe { libc::memfd_create(c"xlat464-test".as_ptr(), 0) };
+        assert!(descriptor > 2);
+        // SAFETY: just created, and owned by nothing else.
+        let mut file = File::from(unsafe { OwnedFd::from_raw_fd(descriptor) });
+        file.write_all(contents).unwrap();
+        // Ownership passes to `read`, which closes it.
+        std::mem::forget(file);
+        descriptor.to_string().into()
+    }
+
+    #[test]
+    fn reads_the_bindings_from_the_inherited_file() {
+        let bindings = vec![kept("2001:db8:1::10", "10.64.0.1", 1), kept("2001:db8:1::11", "10.64.0.200", 2)];
+        assert_eq!(read(&memory_file(&encode(&bindings))).unwrap(), bindings);
+        assert_eq!(read(&memory_file(&encode(&[]))).unwrap(), Vec::new());
+    }
+
+    /// The variable is set by whoever starts the program: nothing it says
+    /// is trusted.
+    #[test]
+    fn reads_nothing_it_was_not_handed() {
+        for value in ["", "handover", "-1", "0", "1", "2", "99999999999"] {
+            assert!(read(&value.into()).is_err(), "{value:?}");
+        }
+        assert!(read(&memory_file(b"")).is_err());
+        assert!(read(&memory_file(b"not a handover of bindings")).is_err());
+        let mut truncated = encode(&[kept("2001:db8:1::10", "10.64.0.1", 1)]);
+        truncated.pop();
+        assert!(read(&memory_file(&truncated)).is_err());
+    }
+
+    #[test]
+    fn a_record_has_the_length_the_version_stands_for() {
+        let one = encode(&[kept("2001:db8:1::10", "10.64.0.1", 1)]);
+        assert_eq!(one.len(), HEADER_LEN + RECORD_LEN);
+        assert_eq!(&one[..MAGIC.len()], MAGIC);
+        assert_eq!(one[MAGIC.len()..HEADER_LEN], [VERSION.to_le_bytes(), 1u32.to_le_bytes()].concat());
+        // More records than any configuration has pool addresses.
+        let mut excessive = encode(&[]);
+        excessive[MAGIC.len() + 4..].copy_from_slice(&(MAX_RECORDS as u32 + 1).to_le_bytes());
+        assert!(decode(&excessive).is_err());
+    }
 }
