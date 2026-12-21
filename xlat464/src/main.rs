@@ -9,6 +9,7 @@
 
 mod clock;
 mod config;
+mod conntrack;
 mod datapath;
 mod discovery;
 mod expiry;
@@ -473,6 +474,11 @@ async fn translate(
         }
         let Started { datapath, mut table, mut allowed, punted } =
             Datapath::start(config, &lan, tap_interface.index, clat.as_ref().map(ClatAddresses::ipv6), carried.kept)?;
+        if config.clat.is_none() {
+            // Before the routes exist: nothing reaches a pool address that
+            // has a new client until its predecessor's entries are gone.
+            conntrack::forget_unbound(config, &table);
+        }
         let mut slow_path = SlowPath::new(punted, tap, Frames::new(&lan, tap_mac))?;
         // Before the routes exist and the addresses are read, so that no
         // change goes unnoticed.

@@ -6,6 +6,21 @@ Changes that are not released yet are collected under "Unreleased".
 
 ## Unreleased
 
+### Fixed
+
+- Conntrack entries no longer outlive the bindings of their pool addresses
+  across a restart. A stop or a crash discards the bindings while the
+  kernel kept the entries, for up to the longest conntrack timeout: a
+  client given the same pool address afterwards could receive packets of
+  an earlier client's connections. Every start now removes the IPv4
+  conntrack entries that name a pool address without a binding, and logs
+  their number. Entries of bindings kept over a reload stay.
+- A packet for a pool address without a binding is discarded quietly. The
+  router's own sockets were told that the transmission had failed locally,
+  and a TCP connection from the router to a client whose binding was gone
+  (an SSH session, for example) then repeated its keep-alive probe twice a
+  second without ever ending, which also inflated `dropped_no_binding`.
+
 ## 0.2.1
 
 ### Changed

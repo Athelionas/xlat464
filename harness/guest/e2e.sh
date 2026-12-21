@@ -377,6 +377,43 @@ TOML
     ! ls /run/xlat464/*.state >/dev/null 2>&1 || { echo "the process record was left behind"; return 1; }
 }
 
+# Conntrack entries in the router's namespace.
+conntrack_count() { r sysctl -n net.netfilter.nf_conntrack_count; }
+
+# A stop discards the bindings, and the kernel keeps the conntrack entries
+# of their pool addresses: the next start removes them, before another
+# client gets the address. Entries of bindings that last, and those of
+# other addresses, stay.
+test_stale_conntrack_entries() {
+    # One entry of the router's own, one of the client's pool address.
+    r ping -c 1 -W 2 $SERVER4 >/dev/null || { echo "router to server"; return 1; }
+    c ping -6 -c 1 -W 2 $SERVER6 >/dev/null || { echo "client to server"; return 1; }
+    [[ $(conntrack_count) -eq 2 ]] || { echo "entries before: $(conntrack_count)"; return 1; }
+
+    r "$XLAT464" reload --config $CONFIG >/dev/null || { echo "the reload command"; return 1; }
+    eventually 10 c ping -6 -c 1 -W 1 -e 4242 $SERVER6 || { echo "echo after the reload"; return 1; }
+    # The first echo's entry survived the reload with its binding.
+    [[ $(conntrack_count) -eq 3 ]] || { echo "entries after the reload: $(conntrack_count)"; return 1; }
+
+    translator_down ours
+    [[ $(conntrack_count) -eq 3 ]] || { echo "entries after the stop: $(conntrack_count)"; return 1; }
+    translator_up ours || { echo "the second start"; return 1; }
+    [[ -z $(bindings) ]] || { echo "bindings after a stop: $(bindings)"; return 1; }
+    [[ $(conntrack_count) -eq 1 ]] || { echo "entries after the start: $(conntrack_count)"; return 1; }
+    c ping -6 -c 1 -W 2 $SERVER6 >/dev/null || { echo "client to server, afterwards"; return 1; }
+}
+
+# A packet for a pool address without a binding disappears like one for a
+# host that is gone: a sender on the router sees no local error, which TCP
+# would answer by repeating a keep-alive probe twice a second for ever.
+test_unbound_pool_address_is_silent() {
+    local unbound=${POOL%.*}.200 output
+    output=$(output_of r ping -c 2 -i 0.2 -W 1 $unbound)
+    grep -q '2 packets transmitted, 0 received' <<<"$output" || { echo "$output"; return 1; }
+    grep -qi 'sendmsg\|buffer space\|errors' <<<"$output" && { echo "the sender saw an error: $output"; return 1; }
+    r "$XLAT464" status --config $CONFIG | awk '$1 == "dropped_no_binding" && $2 == 2 { found = 1 } END { exit !found }'
+}
+
 # More interfaces and sections than a handful: 20 interfaces with two
 # sections each before the client's own, which is the last one. Each
 # section has its own queue of free addresses.

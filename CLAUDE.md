@@ -12,7 +12,7 @@ needed to change the code safely.
 |---|---|
 | `xlat464-common/` | `no_std` code shared by both sides: wire headers, checksums, RFC 6052 addressing, ICMP mapping tables, map names and value layouts (`maps.rs`), counters. Host-testable. |
 | `xlat464-ebpf/` | The eBPF programs `xlat464_ingress` (6→4), `xlat464_egress` (4→6), `xlat464_inject` (slow-path delivery from the TAP device). |
-| `xlat464/` | The daemon: config, loader (`datapath.rs`), routes and interfaces (`network.rs`), binding expiry, `status`, the userspace slow path (`slow_path/`). |
+| `xlat464/` | The daemon: config, loader (`datapath.rs`), routes and interfaces (`network.rs`), binding expiry, removal of stale conntrack entries (`conntrack.rs`), `status`, the userspace slow path (`slow_path/`). |
 | `harness/` | Rootless podman + KVM test and benchmark harness. |
 | `tools/bpf-stack-depth.py` | Static stack-depth check of the eBPF object. |
 | `tools/ci.sh`, `tools/coverage.sh` | The checks of `.github/workflows/ci.yml` (fresh container; the workflow adds the e2e suite on the runner), and line coverage of the unit tests and of the daemon in the VM. |
@@ -143,6 +143,11 @@ podman run --rm -v "$PWD":/work:O docker.io/library/archlinux:base-devel /work/t
   keyed by `ClientKey {ipv6, domain}`.
 - The mapping timeout must be at least every conntrack timeout (checked at
   start-up). Otherwise a reused pool address leaks replies to another client.
+  Bindings that are discarded instead of expiring (stop, crash, a client
+  a reload no longer allows) leave conntrack entries behind: every start of the
+  data path removes those of pool addresses without a binding, before the
+  pools are routed (`conntrack::forget_unbound`). Anything new that frees a
+  binding early must do the same for its address.
 - The slow path handles only what needs whole datagrams: fragmented ICMP, UDP
   without checksum that is fragmented or longer than `SUM_MAX_LEN`, and ICMP
   errors with a movable RFC 4884 extension (the data path resolves the quoted

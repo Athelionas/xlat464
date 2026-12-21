@@ -248,6 +248,23 @@ net.netfilter.nf_conntrack_tcp_timeout_established = 7200
 Timeouts set per rule with nftables `ct timeout` objects cannot be checked
 automatically. Keep them below the mapping timeout as well.
 
+The timeout protects bindings that expire. A stop, a crash, or a reload
+after which a client is no longer allowed discards bindings at once, while the kernel keeps the
+conntrack entries of their pool addresses. Whenever the translator starts
+translating, it therefore removes every IPv4 conntrack entry that names a
+pool address without a binding (over netfilter's netlink interface, which
+needs `CAP_NET_ADMIN`), before it routes the pools. Entries of bindings
+that were kept stay, and so do their connections. The log states how many
+entries were removed, never which. If the removal fails, the translator
+logs a warning and runs: check then that no entries of the pools are left
+(`conntrack -L`), or remove them (`conntrack -D -s <pool>`).
+
+A packet for a pool address without a binding is discarded without a
+reply, like one for a host that has left the network, and is counted as
+`dropped_no_binding`. What sent it retransmits a few times and gives up:
+typically the remote end of a connection whose client lost its binding in
+a restart.
+
 ### Client prefixes
 
 Only clients within `allowed_sources` get a pool address. A network whose
@@ -551,7 +568,9 @@ log. It finds the daemon through the process ID the daemon records in
 `/run/xlat464` (root only), and signals it only if that process is still a
 translator.
 `systemctl restart`, like a stop, discards them: clients then get new pool
-addresses, and connections through the translator break.
+addresses, and connections through the translator break. The conntrack
+entries of those connections are removed at the next start (see "Conntrack
+timeouts and address reuse").
 
 If the daemon stops or crashes, the kernel detaches the TCX links. The daemon
 removes its routes and map pins when it stops; a crash leaves the routes and
