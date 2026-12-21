@@ -70,7 +70,10 @@ impl Failure {
     /// the wire: it is addressed to a placeholder link-layer address.
     ///
     /// A packet for a pool address without a binding disappears quietly,
-    /// as it would on its way to a host that is gone. [`SHOT`] would tell
+    /// as it would on its way to a host that is gone, and as RFC 6146
+    /// has it: the ICMP error is optional for UDP and ICMP (§3.5.1,
+    /// §3.5.3), TCP is discarded silently, and so is a SYN under the
+    /// policy that drops connections from the IPv4 side (§3.5.2.2). [`SHOT`] would tell
     /// a sender on this router that the transmission failed locally, and
     /// TCP then repeats a keep-alive probe twice a second without ever
     /// counting it as lost: a connection of a client whose binding is gone

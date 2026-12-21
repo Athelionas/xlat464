@@ -263,7 +263,14 @@ A packet for a pool address without a binding is discarded without a
 reply, like one for a host that has left the network, and is counted as
 `dropped_no_binding`. What sent it retransmits a few times and gives up:
 typically the remote end of a connection whose client lost its binding in
-a restart.
+a restart. This is the handling RFC 6146 gives an IPv4 packet without a
+binding: UDP and ICMP queries are dropped, and the ICMP error is optional
+(§3.5.1, §3.5.3); TCP segments other than a SYN are discarded silently
+(§3.5.2.2). For a TCP SYN the translator applies the security policy of
+§3.5.2.2 that silently drops connections initiated from the IPv4 side: it
+does not hold the SYN for 6 seconds and then answer with an ICMP Port
+Unreachable error, which would tell a scanner which pool addresses are
+unassigned. Only a client's own packet creates a binding.
 
 ### Client prefixes
 
@@ -589,6 +596,11 @@ These follow from the protocols, not from the implementation:
   same limits.
 * Fragments of one IPv4 UDP datagram without a checksum are recognised as such
   for 15 seconds, the reassembly timeout.
+* The translator maps addresses, not ports, and leaves ports and sessions
+  to the kernel's NAT44 behind it: it does not implement the binding and
+  session tables of RFC 6146. Where that RFC says how to treat a packet
+  without a binding, the translator follows it (see "Conntrack timeouts
+  and address reuse").
 * Fragmented IPv6 packets with an extension header behind the Fragment header
   are rejected. That header exists in the first fragment only, so removing it
   would shift the data against the offsets of the other fragments.
