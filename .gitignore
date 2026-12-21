@@ -2,3 +2,5 @@
 /bench/out/
 /harness/out/
 *.swp
+/packaging/aur/
+/packaging/binaries/

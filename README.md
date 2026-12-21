@@ -86,6 +86,21 @@ makepkg --syncdeps --clean
 pacman -U xlat464-*.pkg.tar.zst
 ```
 
+The releases page of the repository offers the same package ready-made,
+and for other x86-64 distributions with glibc an archive of the program
+with the units and example configurations of the manual installation:
+
+```sh
+sha256sum -c SHA256SUMS
+pacman -U xlat464-0.2.0-1-x86_64.pkg.tar.zst
+```
+
+These files are built from the tag by `packaging/binaries.sh` and are not
+signed: the checksums detect a damaged download, not a replaced file. A
+downloaded binary is a third-party component like any other; where that
+matters, build from the source as above. The program is reproducible: the
+same toolchain produces the same bytes from the tag.
+
 It installs `/usr/bin/xlat464`, both units (`xlat464-nat64.service` and
 `xlat464-clat.service`), this document and the example configurations under
 `/usr/share/doc/xlat464`, and an empty `/etc/xlat464` (mode 0700). No
@@ -698,7 +713,8 @@ distribution's packages, or rustup's pinned toolchain, downloaded from
 static.rust-lang.org), and the crates of `Cargo.lock` and of the standard
 library's lock file from crates.io; the Arch package build does the same. These
 downloads need the same review, and a regulated build environment should
-take them from a reviewed mirror.
+take them from a reviewed mirror. `packaging/binaries.sh`, which builds the
+files of a release, additionally needs bubblewrap.
 
 The runtime uses no external service. The test harness, which is not part of
 the deployment, downloads the `archlinux` base image from docker.io and Arch

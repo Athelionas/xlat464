@@ -112,6 +112,20 @@ packaging/aur.sh <repository URL>
 (cd packaging/aur && makepkg -d -f)        # version X.Y.Z-1, tests and stack check pass
 ```
 
+Then the downloadable files, attached to the tag's release on the
+repository's releases page (title `xlat464 X.Y.Z`, description: the
+release's section of the changelog and a list of the files):
+
+```sh
+packaging/binaries.sh <repository URL>     # needs bubblewrap; writes packaging/binaries
+(cd packaging/binaries && sha256sum -c SHA256SUMS)
+bsdtar -xOf packaging/binaries/*.pkg.tar.zst .BUILDINFO   # no `installed` lines, no home directory
+```
+
+A package built by plain `makepkg` lists every package installed on the
+build machine in `.BUILDINFO`: never publish one. Creating the release
+needs the maintainer's GitHub session, and their confirmation like a push.
+
 `packaging/aur` then holds the files of the AUR package (`PKGBUILD`,
 `.SRCINFO`, `xlat464.install`). Publishing them is the maintainer's step:
 it needs their AUR account. Copy the three files into the clone of the AUR
