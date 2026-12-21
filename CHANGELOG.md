@@ -6,6 +6,15 @@ Changes that are not released yet are collected under "Unreleased".
 
 ## Unreleased
 
+## 0.2.1
+
+### Changed
+
+- The data path looks up the interface once per packet instead of twice,
+  and leaves packets that are neither IPv4 nor IPv6 before any lookup.
+  Translation is unchanged; the egress program takes a few per cent less
+  time per packet.
+
 ### Added
 
 - Releases, from 0.2.0 on, come with binary files on the repository's
