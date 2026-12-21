@@ -47,6 +47,15 @@ const SUM_MAX_BLOCKS: usize = 36;
 /// Longest range [`Packet::sum`] accepts (covers 9000-byte jumbo frames).
 pub const SUM_MAX_LEN: usize = SUM_BLOCK * SUM_MAX_BLOCKS;
 
+/// `skb->protocol`: the EtherType of the network header, also on layer-3
+/// devices. It costs nothing to read, so the programs look at it first.
+#[inline(always)]
+pub fn protocol_of(ctx: &TcContext) -> u16 {
+    // SAFETY: the context pointer is the `__sk_buff` handed to the program,
+    // valid for as long as the program runs.
+    u16::from_be(unsafe { (*ctx.as_ptr().cast::<__sk_buff>()).protocol } as u16)
+}
+
 pub struct Packet<'a> {
     ctx: &'a TcContext,
     /// Offset of the network header: the link-layer header's length.
@@ -75,7 +84,7 @@ impl<'a> Packet<'a> {
     /// layer-3 devices.
     #[inline(always)]
     pub fn protocol(&self) -> u16 {
-        u16::from_be(self.skb().protocol as u16)
+        protocol_of(self.ctx)
     }
 
     /// Whether the packet is a GSO aggregate of several segments.
@@ -161,10 +170,14 @@ impl<'a> Packet<'a> {
     /// metadata); `bpf_skb_adjust_room` then adds or removes the remainder
     /// right after the new base header. `new_len` is never shorter than that
     /// base header, so removed bytes always lie inside the region.
+    ///
+    /// An IPv6 packet's Ethernet header is left to `forward::to_client`,
+    /// which every such packet goes through and which writes or replaces
+    /// the whole of it: one helper call per packet less.
     #[inline(always)]
     pub fn replace_headers(&self, ether_type: u16, old_len: usize, new_len: usize) -> Result<()> {
         self.ctx.change_proto(ether_type.to_be(), 0).or_internal()?;
-        if self.has_ethernet_header() {
+        if ether_type != ETH_P_IPV6 && self.has_ethernet_header() {
             self.store_l2(ETHER_TYPE_OFFSET, &ether_type.to_be_bytes())?;
         }
         let switched_len =

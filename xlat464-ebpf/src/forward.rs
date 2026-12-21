@@ -2,7 +2,7 @@
 //! network.
 
 use core::{
-    mem::{size_of, zeroed},
+    mem::{MaybeUninit, size_of, zeroed},
     ptr::null_mut,
 };
 
@@ -14,7 +14,10 @@ use aya_ebpf::{
     },
     helpers::{bpf_fib_lookup, bpf_redirect_neigh},
 };
-use xlat464_common::{maps::Counter, proto::AF_INET6};
+use xlat464_common::{
+    maps::Counter,
+    proto::{AF_INET6, ETH_P_IPV6},
+};
 
 use crate::{
     config,
@@ -22,15 +25,42 @@ use crate::{
     packet::Packet,
 };
 
-/// Offset of the destination MAC address in the Ethernet header.
-const ETH_DST_OFFSET: usize = 0;
+/// The lookup parameters, aligned for [`clear`].
+#[repr(C, align(8))]
+struct Aligned<T>(T);
+
+/// Clears the lookup parameters in place. The compiler clears a structure
+/// of this size by calling a `memset` that loops over single bytes, for
+/// every packet; volatile writes keep it to one store per eight bytes.
+#[inline(always)]
+fn clear(parameters: &mut MaybeUninit<Aligned<FibLookup>>) -> &mut FibLookup {
+    const WORDS: usize = size_of::<Aligned<FibLookup>>() / size_of::<u64>();
+    const { assert!(size_of::<Aligned<FibLookup>>() == WORDS * size_of::<u64>()) };
+    let words = parameters.as_mut_ptr().cast::<u64>();
+    for index in 0..WORDS {
+        // SAFETY: inside the structure, which is aligned to eight bytes.
+        unsafe { words.add(index).write_volatile(0) };
+    }
+    // SAFETY: every byte is written, and all-zero is a valid value of this
+    // plain C struct.
+    unsafe { &mut parameters.assume_init_mut().0 }
+}
+
+/// An Ethernet header, as [`to_client`] writes it in one helper call.
+#[repr(C)]
+struct EthernetHeader {
+    addresses: [[u8; 6]; 2],
+    ether_type: [u8; 2],
+}
+
 /// Offsets inside the IPv6 header.
 const NEXT_HEADER_OFFSET: usize = 6;
 const SRC_OFFSET: usize = 8;
 const DST_OFFSET: usize = 24;
 
 /// Looks up the route to the (already translated) packet's destination and
-/// sends it out of LAN interface `interface`: the one its pool is routed to.
+/// sends it out of LAN interface `interface`: the one its pool is routed to,
+/// whose packets have a link-layer header of `link_header_len` bytes.
 /// The egress program is already there; the slow path's packets come from
 /// the TAP device.
 ///
@@ -42,9 +72,10 @@ const DST_OFFSET: usize = 24;
 ///   the TAP device's Ethernet header when it redirects to a device without
 ///   one.
 /// * To an Ethernet interface with a resolved neighbour, the Ethernet header
-///   is filled in here; staying on the current interface then needs no
+///   is written here, EtherType included (`Packet::replace_headers` leaves
+///   it to this function); staying on the current interface then needs no
 ///   redirect at all. Unresolved neighbours are left to the kernel's
-///   neighbour subsystem.
+///   neighbour subsystem, which writes the header itself.
 ///
 /// Lookup with a zero `tot_len` lets the kernel check the MTU GSO-aware.
 ///
@@ -54,8 +85,7 @@ const DST_OFFSET: usize = 24;
 /// router advertisements. The kernel's output path routes the packet through
 /// the uplink and resolves the next hop instead.
 #[inline(never)]
-pub fn to_client(pkt: &Packet, interface: u32) -> Result<Action> {
-    let link_header_len = config::link_header_len_of(interface).ok_or(Failure::Drop(Counter::DroppedNoRoute))?;
+pub fn to_client(pkt: &Packet, interface: u32, link_header_len: usize) -> Result<Action> {
     if config::is_clat() {
         if link_header_len == 0 {
             return Ok(send_on(pkt.ifindex(), interface));
@@ -64,8 +94,8 @@ pub fn to_client(pkt: &Packet, interface: u32) -> Result<Action> {
         return Ok(unsafe { bpf_redirect_neigh(interface, null_mut(), 0, 0) } as Action);
     }
     let [next_header] = pkt.header(pkt.l3 + NEXT_HEADER_OFFSET).ok_or(Failure::INTERNAL)?;
-    // SAFETY: plain C struct for which all-zero is a valid value.
-    let mut params: FibLookup = unsafe { zeroed() };
+    let mut parameters = MaybeUninit::uninit();
+    let params = clear(&mut parameters);
     params.family = AF_INET6;
     params.l4_protocol = next_header;
     params.ifindex = interface;
@@ -73,7 +103,7 @@ pub fn to_client(pkt: &Packet, interface: u32) -> Result<Action> {
     params.__bindgen_anon_4.ipv6_dst = address_words(pkt.header(pkt.l3 + DST_OFFSET).ok_or(Failure::INTERNAL)?);
 
     // SAFETY: `params` is a valid, correctly sized lookup structure.
-    let result = unsafe { bpf_fib_lookup(pkt.ctx().as_ptr(), &mut params, size_of::<FibLookup>() as i32, 0) } as u32;
+    let result = unsafe { bpf_fib_lookup(pkt.ctx().as_ptr(), params, size_of::<FibLookup>() as i32, 0) } as u32;
     let resolved = match result {
         BPF_FIB_LKUP_RET_SUCCESS => true,
         BPF_FIB_LKUP_RET_NO_NEIGH => false,
@@ -94,7 +124,8 @@ pub fn to_client(pkt: &Packet, interface: u32) -> Result<Action> {
     if resolved {
         // SAFETY: a successful lookup fills in the MAC addresses.
         let macs = unsafe { params.__bindgen_anon_6.__bindgen_anon_2 };
-        pkt.store_l2(ETH_DST_OFFSET, &[macs.dmac, macs.smac])?;
+        let header = EthernetHeader { addresses: [macs.dmac, macs.smac], ether_type: ETH_P_IPV6.to_be_bytes() };
+        pkt.store_l2(0, &header)?;
         return Ok(send_on(pkt.ifindex(), interface));
     }
     // SAFETY: plain C struct for which all-zero is a valid value.

@@ -24,7 +24,7 @@ use crate::{
     addresses, config,
     maps::Scratchpad,
     outcome::{Action, CONTINUE, Failure, Result, SHOT},
-    packet::Packet,
+    packet::{self, Packet},
     slow_path, stats,
 };
 
@@ -58,6 +58,9 @@ enum Kind {
 
 pub fn run(ctx: &mut TcContext) -> Action {
     let (ctx, mut scratchpad) = Scratchpad::of(ctx);
+    if packet::protocol_of(ctx) != ETH_P_IPV6 {
+        return CONTINUE;
+    }
     let Some(pkt) = Packet::on_lan(ctx) else {
         return CONTINUE;
     };
@@ -72,9 +75,6 @@ pub fn run(ctx: &mut TcContext) -> Action {
 /// every packet entering the interface, so it reads as little as possible.
 #[inline(always)]
 fn domain_of_destination(pkt: &Packet) -> Option<&'static Domain> {
-    if pkt.protocol() != ETH_P_IPV6 {
-        return None;
-    }
     let dst = pkt.header(pkt.l3 + IPV6_DST_OFFSET)?;
     if config::is_clat() {
         // As a CLAT: what is addressed to the CLAT address.

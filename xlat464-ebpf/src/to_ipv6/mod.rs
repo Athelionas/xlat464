@@ -29,7 +29,7 @@ use crate::{
     addresses, config, forward, mapping,
     maps::{PUNTED_DATAGRAMS, Scratchpad},
     outcome::{self, Action, CONTINUE, Failure, Result},
-    packet::{Packet, SUM_MAX_LEN},
+    packet::{self, Packet, SUM_MAX_LEN},
     slow_path, stats,
 };
 
@@ -70,6 +70,9 @@ enum Kind {
 
 pub fn run(ctx: &mut TcContext) -> Action {
     let (ctx, mut scratchpad) = Scratchpad::of(ctx);
+    if packet::protocol_of(ctx) != ETH_P_IP {
+        return CONTINUE;
+    }
     let Some(pkt) = Packet::on_lan(ctx) else {
         return CONTINUE;
     };
@@ -88,9 +91,6 @@ pub fn run(ctx: &mut TcContext) -> Action {
 /// interface, so it reads as little as possible.
 #[inline(always)]
 fn pool_slot_of(pkt: &Packet) -> Option<(&'static Domain, u32)> {
-    if pkt.protocol() != ETH_P_IP {
-        return None;
-    }
     if config::is_clat() {
         // As a CLAT: what this host sends from its CLAT address.
         let src: [u8; 4] = pkt.header(pkt.l3 + IPV4_SRC_OFFSET)?;
@@ -108,10 +108,7 @@ fn pool_slot_of(pkt: &Packet) -> Option<(&'static Domain, u32)> {
 /// apart by, and its packets reach one peer only.
 #[inline(always)]
 fn is_for_clat_gateway(pkt: &Packet) -> bool {
-    config::is_clat()
-        && pkt.protocol() == ETH_P_IP
-        && pkt.has_ethernet_header()
-        && pkt.header(0) == Some(CLAT_GATEWAY_MAC)
+    config::is_clat() && pkt.has_ethernet_header() && pkt.header(0) == Some(CLAT_GATEWAY_MAC)
 }
 
 #[inline(always)]
@@ -125,7 +122,7 @@ fn translate(pkt: &Packet, domain: &Domain, slot: u32, scratchpad: &mut Scratchp
         Kind::IcmpErrorWithExtension => return icmp::punt_error(pkt, packet),
         Kind::IcmpError => icmp::translate_error(pkt, packet, &mut scratchpad.ipv6_rewrite)?,
     }
-    forward::to_client(pkt, pkt.ifindex())
+    forward::to_client(pkt, pkt.ifindex(), pkt.l3)
 }
 
 /// Validates the packet and records what the translation needs. Does not

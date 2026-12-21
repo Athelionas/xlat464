@@ -34,12 +34,10 @@ pub fn run(ctx: &TcContext) -> Action {
 fn deliver(pkt: &Packet) -> Result<Action> {
     let interface = inject_ifindex(pkt.header(ETH_SRC_OFFSET).ok_or(Failure::MALFORMED)?);
     // Only configured interfaces are accepted.
-    if config::link_header_len_of(interface).is_none() {
-        return Err(Failure::Drop(Counter::DroppedNoRoute));
-    }
+    let link_header_len = config::link_header_len_of(interface).ok_or(Failure::Drop(Counter::DroppedNoRoute))?;
     match pkt.protocol() {
         ETH_P_IP => Ok(redirect(interface, BPF_F_INGRESS as u64)),
-        ETH_P_IPV6 => forward::to_client(pkt, interface),
+        ETH_P_IPV6 => forward::to_client(pkt, interface, link_header_len),
         _ => Err(Failure::MALFORMED),
     }
 }
