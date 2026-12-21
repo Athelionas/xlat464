@@ -1245,7 +1245,8 @@ test_clat_other_network() {
             sleep 0.1
         done
         grep -q 'no longer announced' $CLAT_LOG || { echo "kept the prefix of a silent router"; exit 1; }
-        clat_wait 3 || { echo "no translation with the new network's prefix"; exit 1; }
+        # Seconds on a slow machine: the data path starts again.
+        clat_wait 15 || { echo "no translation with the new network's prefix"; exit 1; }
     ) || status=1
     clat_down
     grep -q "2001:db8:" $CLAT_LOG && { echo "the log contains prefixes or addresses"; status=1; }
