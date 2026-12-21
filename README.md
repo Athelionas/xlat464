@@ -36,7 +36,7 @@ programs IPv4 through the network's NAT64.
 
 ## Status
 
-The programs load and pass the verifier on Linux 7.3. All 44 end-to-end tests
+The programs load and pass the verifier on Linux 7.3. All 46 end-to-end tests
 pass in the test harness (see [Testing](#testing)), and the host-side unit
 tests pass. The translator has not yet run on production hardware.
 
@@ -78,7 +78,7 @@ pacman -U xlat464-*.pkg.tar.zst
 A release is built from its tag, with the release's own version number:
 
 ```sh
-git clone --branch v0.2.1 https://github.com/Athelionas/xlat464.git
+git clone --branch v0.2.2 https://github.com/Athelionas/xlat464.git
 cd xlat464
 packaging/aur.sh https://github.com/Athelionas/xlat464.git
 cd packaging/aur
@@ -91,8 +91,8 @@ and for other x86-64 distributions with glibc an archive of the program
 with the units and example configurations of the manual installation:
 
 ```sh
-gh attestation verify xlat464-0.2.1-1-x86_64.pkg.tar.zst --repo Athelionas/xlat464
-pacman -U xlat464-0.2.1-1-x86_64.pkg.tar.zst
+gh attestation verify xlat464-0.2.2-1-x86_64.pkg.tar.zst --repo Athelionas/xlat464
+pacman -U xlat464-0.2.2-1-x86_64.pkg.tar.zst
 ```
 
 These files are built from the tag by the repository's release workflow
@@ -676,6 +676,7 @@ suite in the virtual machine on the runner.
 | rejected_destination | pass |
 | rejected_source | pass |
 | reload | pass |
+| stale_conntrack_entries | pass |
 | status_and_shutdown | pass |
 | tcp_gso_iperf | pass |
 | tcp_transfer | pass |
@@ -686,6 +687,7 @@ suite in the virtual machine on the runner.
 | udp_zero_checksum | pass |
 | udp_zero_checksum_fragmented | pass |
 | udp_zero_checksum_jumbo | pass |
+| unbound_pool_address_is_silent | pass |
 | wireguard_lan | pass |
 
 ### Benchmark (Linux 7.3.9, KVM, veth pairs; 3 × 5 s, median)

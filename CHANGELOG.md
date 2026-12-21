@@ -6,6 +6,8 @@ Changes that are not released yet are collected under "Unreleased".
 
 ## Unreleased
 
+## 0.2.2
+
 ### Fixed
 
 - Conntrack entries no longer outlive the bindings of their pool addresses
