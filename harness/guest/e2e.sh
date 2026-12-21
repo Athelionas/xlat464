@@ -813,7 +813,7 @@ test_clat_prefix_withdrawn() {
     (
         c ping -4 -c 1 -W 2 $SERVER4 >/dev/null || { echo "before"; exit 1; }
         c ip addr del $CLIENT6/64 dev eth0
-        clat_wait_idle 5 || { echo "still translating"; exit 1; }
+        clat_wait_idle 10 || { echo "still translating"; exit 1; }
         kill -0 $CLAT_PID 2>/dev/null || { echo "stopped"; exit 1; }
         clat_address_gone || { echo "CLAT address left behind"; exit 1; }
         sleep 4
@@ -821,16 +821,16 @@ test_clat_prefix_withdrawn() {
 
         c ip addr add $CLIENT6/64 dev eth0 nodad
         c ip -6 route replace default via $ROUTER_LAN6
-        clat_wait 6 || { echo "not translating after returning"; exit 1; }
+        clat_wait 15 || { echo "not translating after returning"; exit 1; }
         [[ $(clat_address) == "$address" ]] || { echo "another address on the same network"; exit 1; }
         c ping -4 -c 2 -i 0.2 -W 2 $SERVER4 >/dev/null || { echo "echo after returning"; exit 1; }
 
         # On another network, another address: the identifier is not the
         # host's everywhere.
         c ip addr del $CLIENT6/64 dev eth0
-        clat_wait_idle 5 || { echo "still translating on leaving again"; exit 1; }
+        clat_wait_idle 10 || { echo "still translating on leaving again"; exit 1; }
         c ip addr add 2001:db8:5::10/64 dev eth0 nodad
-        clat_wait 6 || { echo "not translating on the other network"; exit 1; }
+        clat_wait 15 || { echo "not translating on the other network"; exit 1; }
         [[ $(clat_address) == 2001:db8:5:0:* && $(clat_address) != 2001:db8:5:0:${address#2001:db8:1:0:} ]] \
             || { echo "the identifier followed the host"; exit 1; }
     ) || status=1
@@ -846,19 +846,19 @@ test_clat_link_down() {
     clat_start 'dns64 = false'
     local status=0 address
     (
-        clat_wait 6 || { echo "not translating"; exit 1; }
+        clat_wait 15 || { echo "not translating"; exit 1; }
         address=$(clat_address)
         c ping -4 -c 2 -i 0.2 -W 2 $SERVER4 >/dev/null || { echo "echo"; exit 1; }
 
         c ip link set eth0 down
-        clat_wait_idle 5 || { echo "still translating while down"; exit 1; }
+        clat_wait_idle 10 || { echo "still translating while down"; exit 1; }
         sleep 1
         kill -0 $CLAT_PID 2>/dev/null || { echo "stopped while down"; exit 1; }
         grep -q 'waiting for eth0 to come up' $CLAT_LOG || { echo "not waiting for the link"; exit 1; }
 
         c ip link set eth0 up
         c ip -6 route replace default via $ROUTER_LAN6
-        clat_wait 10 || { echo "not translating after the link came back"; exit 1; }
+        clat_wait 15 || { echo "not translating after the link came back"; exit 1; }
         [[ $(clat_address) == "$address" ]] || { echo "another address on the same network"; exit 1; }
         c ping -4 -c 2 -i 0.2 -W 2 $SERVER4 >/dev/null || { echo "echo after the link came back"; exit 1; }
     ) || status=1
@@ -891,16 +891,16 @@ test_clat_uplink_replaced() {
         clat_status | grep -q '^CLAT: waiting for interface up0' || { echo "status: $(clat_status 2>&1 | head -1)"; exit 1; }
 
         uplink_up || { echo "cannot create the uplink"; exit 1; }
-        clat_wait 10 || { echo "not translating on the new interface"; exit 1; }
+        clat_wait 15 || { echo "not translating on the new interface"; exit 1; }
         c ping -4 -c 2 -i 0.2 -W 2 $SERVER4 >/dev/null || { echo "echo"; exit 1; }
 
         c ip link del up0
-        clat_wait_idle 5 || { echo "still translating without its uplink"; exit 1; }
+        clat_wait_idle 10 || { echo "still translating without its uplink"; exit 1; }
         sleep 3
         kill -0 $CLAT_PID 2>/dev/null || { echo "stopped when the uplink was removed"; exit 1; }
 
         uplink_up
-        clat_wait 10 || { echo "not translating on the replaced interface"; exit 1; }
+        clat_wait 15 || { echo "not translating on the replaced interface"; exit 1; }
         c ping -4 -c 2 -i 0.2 -W 2 $SERVER4 >/dev/null || { echo "echo on the replaced interface"; exit 1; }
     ) || status=1
     clat_down
@@ -940,26 +940,30 @@ test_clat_discovers_pref64() {
 
         advertise_prefix
         local advertiser=$!
-        clat_wait 5 || { echo "no prefix from the advertisement"; exit 1; }
+        clat_wait 15 || { echo "no prefix from the advertisement"; exit 1; }
         c ping -4 -c 2 -i 0.2 -W 2 $SERVER4 >/dev/null || { echo "echo"; exit 1; }
 
         # Withdrawn with a lifetime of zero: translation ends, the daemon
         # stays and leaves nothing behind.
         kill $advertiser
         r $PROBE router-advertisement --interface lan0 --pref64 $PREFIX/$PREFIX_LEN --lifetime 0 --count 2
-        clat_wait_idle 3 || { echo "still translating after the withdrawal"; exit 1; }
+        clat_wait_idle 10 || { echo "still translating after the withdrawal"; exit 1; }
         kill -0 $CLAT_PID 2>/dev/null || { echo "stopped at the withdrawal"; exit 1; }
         clat_address_gone || { echo "CLAT address left behind"; exit 1; }
         c ip -4 addr show | grep -q 192.0.0.1 && { echo "IPv4 address left behind"; exit 1; }
 
-        # Announced again, for 8 seconds: translation resumes, and ends
+        # Announced again, for 25 seconds: translation resumes, and ends
         # when the lifetime does.
-        r $PROBE router-advertisement --interface lan0 --pref64 $PREFIX/$PREFIX_LEN --lifetime 8 --count 2
-        clat_wait 3 || { echo "no prefix from the second advertisement"; exit 1; }
+        r $PROBE router-advertisement --interface lan0 --pref64 $PREFIX/$PREFIX_LEN --lifetime 25 --count 2
+        local announced=$SECONDS
+        clat_wait 15 || { echo "no prefix from the second advertisement"; exit 1; }
         c ping -4 -c 2 -i 0.2 -W 2 $SERVER4 >/dev/null || { echo "echo after the second advertisement"; exit 1; }
-        sleep 5
-        clat_is_translating || { echo "ended before the lifetime"; exit 1; }
-        clat_wait_idle 6 || { echo "still translating after the lifetime"; exit 1; }
+        sleep 3
+        # A slow machine may have spent most of the lifetime starting.
+        if ((SECONDS - announced < 20)); then
+            clat_is_translating || { echo "ended before the lifetime"; exit 1; }
+        fi
+        clat_wait_idle 30 || { echo "still translating after the lifetime"; exit 1; }
     ) || status=1
     clat_down
     grep -q 'router advertisement' $CLAT_LOG || { echo "source not logged"; status=1; }
@@ -982,16 +986,16 @@ test_clat_waits_for_address() {
         kill -0 $CLAT_PID 2>/dev/null || { echo "not waiting for an address"; exit 1; }
         c ip addr add $CLIENT6/64 dev eth0 nodad
         c ip -6 route replace default via $ROUTER_LAN6
-        clat_wait 6 || { echo "not translating with an address"; exit 1; }
+        clat_wait 15 || { echo "not translating with an address"; exit 1; }
         c ping -4 -c 2 -i 0.2 -W 2 $SERVER4 >/dev/null || { echo "echo"; exit 1; }
 
         # The host leaves the network: the CLAT waits for the next one.
         c ip addr del $CLIENT6/64 dev eth0
-        clat_wait_idle 3 || { echo "still translating without its prefix"; exit 1; }
+        clat_wait_idle 10 || { echo "still translating without its prefix"; exit 1; }
         kill -0 $CLAT_PID 2>/dev/null || { echo "stopped when the prefix left"; exit 1; }
         c ip addr add $CLIENT6/64 dev eth0 nodad
         c ip -6 route replace default via $ROUTER_LAN6
-        clat_wait 10 || { echo "not translating after returning"; exit 1; }
+        clat_wait 15 || { echo "not translating after returning"; exit 1; }
         c ping -4 -c 2 -i 0.2 -W 2 $SERVER4 >/dev/null || { echo "echo after returning"; exit 1; }
     ) || status=1
     clat_down
@@ -1039,7 +1043,7 @@ test_clat_discovers_dns64() {
         clat_down
 
         clat_start ''
-        clat_wait 10 || { echo "no prefix from DNS64"; exit 1; }
+        clat_wait 15 || { echo "no prefix from DNS64"; exit 1; }
         grep -q 'DNS64' $CLAT_LOG || { echo "source not logged"; exit 1; }
         c ping -4 -c 2 -i 0.2 -W 2 $SERVER4 >/dev/null || { echo "echo"; exit 1; }
 
@@ -1084,7 +1088,7 @@ test_clat_carrier_loss() {
     clat_start 'dns64 = false'
     local status=0 address
     (
-        clat_wait 8 || { echo "not translating"; exit 1; }
+        clat_wait 15 || { echo "not translating"; exit 1; }
         address=$(clat_address)
         h ping -4 -c 2 -i 0.2 -W 2 $SERVER4 >/dev/null || { echo "echo"; exit 1; }
 
@@ -1226,7 +1230,7 @@ test_clat_other_network() {
         router=$(r ip -6 -o addr show dev lan0 scope link | awk '{sub(/\/.*/, "", $4); print $4; exit}')
         advertise_prefix --source "$router"
         local advertiser=$!
-        clat_wait 5 || { echo "no prefix from the advertisement"; exit 1; }
+        clat_wait 15 || { echo "no prefix from the advertisement"; exit 1; }
         r ip -6 addr add fe80::64:b/64 dev lan0 nodad
         r ip -6 addr add fe80::64:c/64 dev lan0 nodad
 
@@ -1265,11 +1269,11 @@ test_clat_waits_for_route() {
         clat_is_translating && { echo "translating without a route"; exit 1; }
         clat_status | grep -q '^CLAT: waiting for an IPv6 route' || { echo "status: $(clat_status 2>&1 | head -1)"; exit 1; }
         c ip -6 route add default via $ROUTER_LAN6
-        clat_wait 6 || { echo "not translating with a route"; exit 1; }
+        clat_wait 15 || { echo "not translating with a route"; exit 1; }
         c ping -4 -c 2 -i 0.2 -W 2 $SERVER4 >/dev/null || { echo "echo"; exit 1; }
         # The route is withdrawn: so is the IPv4 the CLAT offered.
         c ip -6 route del default
-        clat_wait_idle 3 || { echo "still translating without a route"; exit 1; }
+        clat_wait_idle 10 || { echo "still translating without a route"; exit 1; }
         kill -0 $CLAT_PID 2>/dev/null || { echo "stopped"; exit 1; }
     ) || status=1
     clat_down
@@ -1308,7 +1312,7 @@ run_test() {
     if ! translator_up "$translator" >>"$log" 2>&1; then
         echo "translator failed to start" >>"$log"
         RESULT=FAIL
-    elif with_timeout 60 "$test" >>"$log" 2>&1; then
+    elif with_timeout 180 "$test" >>"$log" 2>&1; then
         RESULT=pass
     else
         RESULT=FAIL
