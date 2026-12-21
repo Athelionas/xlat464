@@ -68,11 +68,18 @@ impl Failure {
 
     /// Action on the IPv4 egress path. A rejected IPv4 packet must not reach
     /// the wire: it is addressed to a placeholder link-layer address.
+    ///
+    /// A packet for a pool address without a binding disappears quietly,
+    /// as it would on its way to a host that is gone. [`SHOT`] would tell
+    /// a sender on this router that the transmission failed locally, and
+    /// TCP then repeats a keep-alive probe twice a second without ever
+    /// counting it as lost: a connection of a client whose binding is gone
+    /// would never end.
     #[inline(always)]
     pub fn egress_action(self) -> Action {
         let (Self::Reject(counter) | Self::Drop(counter)) = self;
         stats::count(counter);
-        SHOT
+        if matches!(counter, Counter::DroppedNoBinding) { consumed_on_egress() } else { SHOT }
     }
 }
 
