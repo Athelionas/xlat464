@@ -1,0 +1,95 @@
+# Builds the binary files of a release from its tag, signs them and
+# publishes them on the releases page. Runs when a tag v<version> is pushed;
+# started by hand on a branch, it releases the tag of that branch's version.
+#
+# The build job has no write access and no signing identity; the publishing
+# job runs no code of the repository except packaging/release-notes.sh.
+# Actions are pinned to commits (the comment names the version).
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    container: docker.io/library/archlinux:base-devel
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Install git (the checkout needs it for a repository)
+        run: pacman -Syu --noconfirm --needed git
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Version
+        id: version
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+          [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "unexpected version: $version"; exit 1; }
+          if [[ $REF_TYPE == tag && $REF_NAME != "v$version" ]]; then
+              echo "tag $REF_NAME does not match version $version"; exit 1
+          fi
+          echo "version=$version" >>"$GITHUB_OUTPUT"
+      - name: Build
+        env:
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          mkdir binaries
+          packaging/ci.sh "https://github.com/$REPOSITORY.git" "$PWD/binaries"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: binaries
+          path: binaries/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write       # the release
+      id-token: write       # the signing identity of this workflow run
+      attestations: write   # the signature
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: binaries
+          path: binaries
+      - name: Check the files
+        working-directory: binaries
+        run: sha256sum -c SHA256SUMS
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: binaries/*
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          packaging/release-notes.sh "$VERSION" "$REPOSITORY" >notes.md
+          gh release create "v$VERSION" --repo "$REPOSITORY" --verify-tag \
+              --title "xlat464 $VERSION" --notes-file notes.md binaries/*

@@ -6,6 +6,14 @@ Changes that are not released yet are collected under "Unreleased".
 
 ## Unreleased
 
+### Added
+
+- Releases, from 0.2.0 on, come with binary files on the repository's
+  releases page: the Arch Linux package and an archive for other x86-64
+  distributions with glibc. They are built from the tag by a public
+  workflow and signed with a GitHub artifact attestation
+  (`gh attestation verify`).
+
 ## 0.2.0
 
 ### Upgrade notes

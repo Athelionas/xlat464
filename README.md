@@ -91,15 +91,23 @@ and for other x86-64 distributions with glibc an archive of the program
 with the units and example configurations of the manual installation:
 
 ```sh
-sha256sum -c SHA256SUMS
+gh attestation verify xlat464-0.2.0-1-x86_64.pkg.tar.zst --repo Athelionas/xlat464
 pacman -U xlat464-0.2.0-1-x86_64.pkg.tar.zst
 ```
 
-These files are built from the tag by `packaging/binaries.sh` and are not
-signed: the checksums detect a damaged download, not a replaced file. A
-downloaded binary is a third-party component like any other; where that
-matters, build from the source as above. The program is reproducible: the
-same toolchain produces the same bytes from the tag.
+These files are built from the tag by the repository's release workflow
+(`.github/workflows/release.yml`) and signed with a GitHub artifact
+attestation: a Sigstore signature that names the commit and the workflow
+run that produced the file, made with an identity that exists only for that
+run, so there is no signing key that could be lost or stolen. `gh
+attestation verify` (GitHub CLI) checks it; `SHA256SUMS` alone detects a
+damaged download, not a replaced file. The signature says where a file was
+built, not that it is fit for a purpose: a downloaded binary remains a
+third-party component, and it rests on GitHub's build service and the
+public Sigstore service. Where that does not suffice, build from the
+source as above. The program is reproducible: `packaging/binaries.sh`
+builds the same archive, byte for byte, from the tag, which allows
+checking the published one independently.
 
 It installs `/usr/bin/xlat464`, both units (`xlat464-nat64.service` and
 `xlat464-clat.service`), this document and the example configurations under
@@ -715,6 +723,14 @@ library's lock file from crates.io; the Arch package build does the same. These
 downloads need the same review, and a regulated build environment should
 take them from a reviewed mirror. `packaging/binaries.sh`, which builds the
 files of a release, additionally needs bubblewrap.
+
+The published binary files are built on GitHub Actions: GitHub's hosted
+runners, the `archlinux:base-devel` container image from Docker Hub and
+Arch Linux's packages in it, GitHub's own actions (`checkout`,
+`upload-artifact`, `download-artifact`, `attest-build-provenance`, pinned
+to commits), and the public Sigstore service for the signature, whose
+transparency log is public. Verifying a signature needs the GitHub CLI.
+Each of these is a third-party service or component in the sense above.
 
 The runtime uses no external service. The test harness, which is not part of
 the deployment, downloads the `archlinux` base image from docker.io and Arch

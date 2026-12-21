@@ -16,7 +16,7 @@ needed to change the code safely.
 | `harness/` | Rootless podman + KVM test and benchmark harness. |
 | `tools/bpf-stack-depth.py` | Static stack-depth check of the eBPF object. |
 | `dist/` | systemd unit and example configurations, NAT64 and CLAT (parsed by unit tests). |
-| `packaging/` | Arch Linux package: `arch/PKGBUILD` builds the checked-out commit and rewrites the units' paths to `/usr`; `aur.sh` derives the definition of a published release from it; `binaries.sh` builds a release's downloadable files, without the build machine's details. |
+| `packaging/` | Arch Linux package: `arch/PKGBUILD` builds the checked-out commit and rewrites the units' paths to `/usr`; `aur.sh` derives the definition of a published release from it; `binaries.sh` builds a release's downloadable files, without the build machine's details; `ci.sh` does so in a fresh container, for `.github/workflows/release.yml`, which signs and publishes them when a tag is pushed. |
 
 ## Commands
 

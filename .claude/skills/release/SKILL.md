@@ -112,19 +112,27 @@ packaging/aur.sh <repository URL>
 (cd packaging/aur && makepkg -d -f)        # version X.Y.Z-1, tests and stack check pass
 ```
 
-Then the downloadable files, attached to the tag's release on the
-repository's releases page (title `xlat464 X.Y.Z`, description: the
-release's section of the changelog and a list of the files):
+The pushed tag starts the workflow `.github/workflows/release.yml`, which
+builds the downloadable files in a fresh container (`packaging/ci.sh`),
+signs them with an artifact attestation and publishes the release with the
+changelog's section as its description (`packaging/release-notes.sh`).
+Check its result, which takes about ten minutes:
 
 ```sh
 packaging/binaries.sh <repository URL>     # needs bubblewrap; writes packaging/binaries
-(cd packaging/binaries && sha256sum -c SHA256SUMS)
-bsdtar -xOf packaging/binaries/*.pkg.tar.zst .BUILDINFO   # no `installed` lines, no home directory
+cat packaging/binaries/SHA256SUMS          # the archive's line must equal the published one
+gh attestation verify <downloaded file> --repo <owner>/<name>
 ```
 
-A package built by plain `makepkg` lists every package installed on the
-build machine in `.BUILDINFO`: never publish one. Creating the release
-needs the maintainer's GitHub session, and their confirmation like a push.
+The archive is reproducible, the package is not (it records its build
+date): compare the archive. If the workflow failed, fix it on `main` and
+start it there by hand ("Run workflow"): it then releases the tag of the
+version in `main`'s `Cargo.toml`, with `main`'s scripts. The workflow's
+actions are pinned to commits; update the pins deliberately, from the
+actions' own repositories.
+
+Never publish a package built by plain `makepkg` on a development machine:
+its `.BUILDINFO` lists every package installed there.
 
 `packaging/aur` then holds the files of the AUR package (`PKGBUILD`,
 `.SRCINFO`, `xlat464.install`). Publishing them is the maintainer's step:
