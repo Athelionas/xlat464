@@ -127,7 +127,9 @@ gh attestation verify <downloaded file> --repo <owner>/<name>
 The archive is reproducible, the package is not (it records its build
 date): compare the archive. If the workflow failed, fix it on `main` and
 start it there by hand ("Run workflow"): it then releases the tag of the
-version in `main`'s `Cargo.toml`, with `main`'s scripts. The workflow's
+version in `main`'s `Cargo.toml`, with `main`'s scripts. Its `version`
+input builds an earlier release instead, with the package definition of
+that tag, and does not mark it as the latest. The workflow's
 actions are pinned to commits; update the pins deliberately, from the
 actions' own repositories.
 

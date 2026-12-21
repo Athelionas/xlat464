@@ -1,6 +1,8 @@
 # Builds the binary files of a release from its tag, signs them and
 # publishes them on the releases page. Runs when a tag v<version> is pushed;
-# started by hand on a branch, it releases the tag of that branch's version.
+# started by hand on a branch, it releases the tag of that branch's version,
+# or of the version given, with that branch's scripts and the tag's own
+# package definition.
 #
 # The build job has no write access and no signing identity; the publishing
 # job runs no code of the repository except packaging/release-notes.sh.
@@ -11,6 +13,11 @@ on:
   push:
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      version:
+        description: 'An earlier release to build (e.g. 0.1.0); empty: the version of Cargo.toml'
+        required: false
+        type: string
 
 permissions: {}
 
@@ -31,6 +38,7 @@ jobs:
       contents: read
     outputs:
       version: ${{ steps.version.outputs.version }}
+      latest: ${{ steps.version.outputs.latest }}
     steps:
       - name: Install git (the checkout needs it for a repository)
         run: pacman -Syu --noconfirm --needed git
@@ -42,9 +50,13 @@ jobs:
         env:
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
+          REQUESTED: ${{ inputs.version }}
         run: |
-          version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+          current=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+          version=${REQUESTED:-$current}
           [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "unexpected version: $version"; exit 1; }
+          # An earlier release must not become the one marked as latest.
+          if [[ $version == "$current" ]]; then echo "latest=true"; else echo "latest=false"; fi >>"$GITHUB_OUTPUT"
           if [[ $REF_TYPE == tag && $REF_NAME != "v$version" ]]; then
               echo "tag $REF_NAME does not match version $version"; exit 1
           fi
@@ -52,9 +64,10 @@ jobs:
       - name: Build
         env:
           REPOSITORY: ${{ github.repository }}
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
           mkdir binaries
-          packaging/ci.sh "https://github.com/$REPOSITORY.git" "$PWD/binaries"
+          packaging/ci.sh "https://github.com/$REPOSITORY.git" "$PWD/binaries" "$VERSION"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: binaries
@@ -89,7 +102,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.build.outputs.version }}
           REPOSITORY: ${{ github.repository }}
+          LATEST: ${{ needs.build.outputs.latest }}
         run: |
           packaging/release-notes.sh "$VERSION" "$REPOSITORY" >notes.md
-          gh release create "v$VERSION" --repo "$REPOSITORY" --verify-tag \
+          gh release create "v$VERSION" --repo "$REPOSITORY" --verify-tag --latest="$LATEST" \
               --title "xlat464 $VERSION" --notes-file notes.md binaries/*
