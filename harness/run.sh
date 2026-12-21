@@ -7,7 +7,8 @@
 # Loading eBPF programs needs real root, which the VM provides without
 # touching the host.
 #
-# Usage: harness/run.sh [--rebuild] [--cpus N] e2e|bench|shell|run|units [ARGS...]
+# Usage: harness/run.sh [--rebuild] [--no-build] [--cpus N] e2e|bench|shell|run|units [ARGS...]
+#   --no-build: use target/release/xlat464 as it is (built elsewhere, as in CI).
 #   run: executes ARGS as a command in the VM (for debugging).
 #   units: boots systemd and tests the package's units (guest/units.sh).
 set -euo pipefail
@@ -18,10 +19,12 @@ OUT=$HARNESS/out
 IMAGE=xlat464-harness
 CPUS=8
 REBUILD=
+BUILD=1
 
 while [[ $# -gt 0 ]]; do
     case $1 in
         --rebuild) REBUILD=1; shift ;;
+        --no-build) BUILD=; shift ;;
         --cpus) CPUS=$2; shift 2 ;;
         *) break ;;
     esac
@@ -31,8 +34,12 @@ shift || true
 [[ $MODE =~ ^(e2e|bench|shell|run|units)$ ]] || { echo "unknown mode $MODE" >&2; exit 2; }
 [[ -w /dev/kvm ]] || { echo "/dev/kvm is not accessible" >&2; exit 1; }
 
-echo ">> building xlat464"
-(cd "$REPO" && cargo build --release --quiet)
+if [[ -n $BUILD ]]; then
+    echo ">> building xlat464"
+    (cd "$REPO" && cargo build --release --quiet)
+else
+    [[ -x $REPO/target/release/xlat464 ]] || { echo "target/release/xlat464 is missing" >&2; exit 1; }
+fi
 
 if [[ -n $REBUILD ]] || ! podman image exists "$IMAGE"; then
     echo ">> building the $IMAGE image"

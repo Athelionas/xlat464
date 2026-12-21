@@ -15,6 +15,7 @@ needed to change the code safely.
 | `xlat464/` | The daemon: config, loader (`datapath.rs`), routes and interfaces (`network.rs`), binding expiry, `status`, the userspace slow path (`slow_path/`). |
 | `harness/` | Rootless podman + KVM test and benchmark harness. |
 | `tools/bpf-stack-depth.py` | Static stack-depth check of the eBPF object. |
+| `tools/ci.sh`, `tools/coverage.sh` | The checks of `.github/workflows/ci.yml` (fresh container; the workflow adds the e2e suite on the runner), and line coverage of the unit tests and of the daemon in the VM. |
 | `dist/` | systemd unit and example configurations, NAT64 and CLAT (parsed by unit tests). |
 | `packaging/` | Arch Linux package: `arch/PKGBUILD` builds the checked-out commit and rewrites the units' paths to `/usr`; `aur.sh` derives the definition of a published release from it; `binaries.sh` builds a release's downloadable files, without the build machine's details; `ci.sh` does so in a fresh container, for `.github/workflows/release.yml`, which signs and publishes them when a tag is pushed. |
 
@@ -32,6 +33,8 @@ harness/run.sh run CMD...       # run an ad-hoc command or script in the VM
 (cd packaging/arch && makepkg -d -f)   # the package, from the last commit (commit first)
 harness/run.sh run /work/harness/guest/package.sh   # install and test that package in the VM
 harness/run.sh units            # run that package's units under systemd, sandbox included
+tools/coverage.sh [--e2e]       # line coverage: unit tests, with --e2e also the daemon in the VM
+podman run --rm -v "$PWD":/work:O docker.io/library/archlinux:base-devel /work/tools/ci.sh   # what CI checks
 ```
 
 - The toolchain is pinned to 1.98 (`rust-toolchain.toml`); aya requires at
@@ -53,6 +56,11 @@ harness/run.sh units            # run that package's units under systemd, sandbo
   of the build host are kept out of the binary by the `RUSTC_WRAPPER` in the
   `PKGBUILD`, the only hook that reaches aya-build's nested eBPF build.
 - Never load the programs on the development host: use the VM.
+- Unit tests need no privileges and no kernel state, and CI runs them as
+  root in a container: code that reads `/proc` or a device takes the path
+  as a parameter (`sysctl::check_in`), and the slow path is tested with
+  `Tap::to` in place of the TAP device. What needs the kernel is tested in
+  `harness/guest/e2e.sh`.
 
 ## eBPF constraints
 

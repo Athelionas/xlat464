@@ -582,6 +582,7 @@ harness/run.sh e2e               # end-to-end tests
 harness/run.sh units             # the packaged systemd units, sandbox included
 harness/run.sh bench             # benchmark
 harness/run.sh shell             # interactive shell in the test VM
+tools/coverage.sh [--e2e]        # line coverage of the unit tests, and of the end-to-end suite
 ```
 
 The harness needs podman and KVM, but no root privileges. It builds an Arch
@@ -591,6 +592,21 @@ router and an IPv4-only server. In the `clat` tests the client runs the
 translator as a CLAT against the router's NAT64, the complete 464XLAT path.
 Only documentation addresses are used. Results
 are written to `harness/out/`.
+
+The unit tests cover the code that needs no kernel: addressing, checksums,
+the header and ICMP translation tables, the configuration, the slow path
+from a punted record to the frames it sends, discovery, the handover of a
+reload and the checks of kernel settings. What loads programs, changes
+routes or reads maps is covered by the end-to-end suite, and the eBPF
+programs by that suite alone. `tools/coverage.sh` measures both for the
+daemon and the shared crate: the unit tests execute 75 % of the lines,
+and together with the end-to-end suite 97 %.
+
+Every pull request and every commit on `main` is checked by
+`.github/workflows/ci.yml`: formatting, clippy, the release build, the
+stack depth of the eBPF programs and the unit tests in a fresh Arch Linux
+container (`tools/ci.sh`, which runs the same locally), then the end-to-end
+suite in the virtual machine on the runner.
 
 ### End-to-end results (Linux 7.3.9)
 
@@ -731,6 +747,14 @@ Arch Linux's packages in it, GitHub's own actions (`checkout`,
 to commits), and the public Sigstore service for the signature, whose
 transparency log is public. Verifying a signature needs the GitHub CLI.
 Each of these is a third-party service or component in the sense above.
+
+The checks of commits and pull requests (`.github/workflows/ci.yml`) run
+on the same runners, container image and actions, without the signing
+service. Their end-to-end job additionally installs QEMU and podman from
+Ubuntu's packages on the runner and uses what the test harness downloads
+(below). Measuring coverage (`tools/coverage.sh`) needs the `llvm-tools`
+component of the Rust toolchain, a download from static.rust-lang.org. None
+of this is part of a build or of the deployment.
 
 The runtime uses no external service. The test harness, which is not part of
 the deployment, downloads the `archlinux` base image from docker.io and Arch
