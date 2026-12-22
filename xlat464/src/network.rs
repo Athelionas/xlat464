@@ -772,7 +772,7 @@ impl Routing {
                 .handle
                 .neighbours()
                 .add(uplink.index, IpAddr::V4(CLAT_GATEWAY))
-                .link_local_address(&GATEWAY_LINK_ADDRESS)
+                .link_layer_address(&GATEWAY_LINK_ADDRESS)
                 .state(NeighbourState::Permanent)
                 .replace();
             let neighbour = request.message_mut().clone();
@@ -809,7 +809,7 @@ impl Routing {
                 .handle
                 .neighbours()
                 .add(interface.index, IpAddr::V6(gateway(translation)))
-                .link_local_address(&GATEWAY_LINK_ADDRESS)
+                .link_layer_address(&GATEWAY_LINK_ADDRESS)
                 .state(NeighbourState::Permanent)
                 .replace();
             let neighbour = request.message_mut().clone();

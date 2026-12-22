@@ -8,6 +8,10 @@
 //! eBPF build only, never for the daemon.
 
 use aya_build::{Package, Toolchain};
+// The build dependency reruns this script when the eBPF crate or what it
+// depends on (`xlat464-common`) changes: aya-build watches only the crate's
+// own directory. Naming it here tells cargo that it is in use.
+use xlat464_ebpf as _;
 
 const EBPF_PACKAGE: &str = "xlat464-ebpf";
 const TOOLCHAIN_FILE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../rust-toolchain.toml");

@@ -6,6 +6,15 @@ Changes that are not released yet are collected under "Unreleased".
 
 ## Unreleased
 
+### Changed
+
+- Builds with rustup use Rust 1.100, which `rust-toolchain.toml` now pins;
+  Rust 1.98 remains the minimum. The netlink crates are updated to
+  rtnetlink 0.24 and netlink-packet-route 0.34, and the other crates of
+  `Cargo.lock` to their latest versions. The updated crates bring one new
+  indirect dependency, zerocopy, which regulated environments must review
+  like the others.
+
 ## 0.2.2
 
 ### Fixed

@@ -14,8 +14,8 @@ futures = "0.3"
 libc = "0.2"
 log = "0.4"
 xlat464-common = { workspace = true, features = ["user"] }
-netlink-packet-route = "0.26"
-rtnetlink = "0.19"
+netlink-packet-route = "0.34"
+rtnetlink = "0.24"
 rustix = { version = "1", features = ["fs", "process", "rand", "time"] }
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["macros", "net", "rt", "signal", "time"] }

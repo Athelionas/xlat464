@@ -37,8 +37,8 @@ tools/coverage.sh [--e2e]       # line coverage: unit tests, with --e2e also the
 podman run --rm -v "$PWD":/work:O docker.io/library/archlinux:base-devel /work/tools/ci.sh   # what CI checks
 ```
 
-- The toolchain is pinned to 1.98 (`rust-toolchain.toml`); aya requires at
-  least that. It also builds the eBPF object: `xlat464/build.rs` sets
+- The toolchain is pinned to 1.100 (`rust-toolchain.toml`); aya requires at
+  least 1.98. It also builds the eBPF object: `xlat464/build.rs` sets
   `RUSTC_BOOTSTRAP=1` for the nested build only. Without rustup (a
   distribution's build environment) the compiler in PATH builds both; `packaging/aur.sh` plus a clean container tests that.
   A different compiler changes the eBPF code: rerun the stack check and e2e.
