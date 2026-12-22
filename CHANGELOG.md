@@ -6,6 +6,8 @@ Changes that are not released yet are collected under "Unreleased".
 
 ## Unreleased
 
+## 0.2.3
+
 ### Changed
 
 - Builds with rustup use Rust 1.100, which `rust-toolchain.toml` now pins;

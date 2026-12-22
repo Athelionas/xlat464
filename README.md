@@ -78,7 +78,7 @@ pacman -U xlat464-*.pkg.tar.zst
 A release is built from its tag, with the release's own version number:
 
 ```sh
-git clone --branch v0.2.2 https://github.com/Athelionas/xlat464.git
+git clone --branch v0.2.3 https://github.com/Athelionas/xlat464.git
 cd xlat464
 packaging/aur.sh https://github.com/Athelionas/xlat464.git
 cd packaging/aur
@@ -91,8 +91,8 @@ and for other x86-64 distributions with glibc an archive of the program
 with the units and example configurations of the manual installation:
 
 ```sh
-gh attestation verify xlat464-0.2.2-1-x86_64.pkg.tar.zst --repo Athelionas/xlat464
-pacman -U xlat464-0.2.2-1-x86_64.pkg.tar.zst
+gh attestation verify xlat464-0.2.3-1-x86_64.pkg.tar.zst --repo Athelionas/xlat464
+pacman -U xlat464-0.2.3-1-x86_64.pkg.tar.zst
 ```
 
 These files are built from the tag by the repository's release workflow
